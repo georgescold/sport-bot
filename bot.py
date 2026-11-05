@@ -9,6 +9,8 @@ bot.py - Bot Discord "Road to sub 38"
   8h00 quotidien           → séance du jour + note du coach + boutons de validation
                              (jour de repos → propose une séance à saisir :
                               muscu ou course à pied)
+  8h00 le lundi            → en plus, juste avant : bloc de la semaine à venir,
+                             toutes les séances jour par jour (lun→dim)
   toutes les 30 min        → prévient si le coach modifie la journée après 8h00 (jusqu'à minuit)
   21h05 quotidien          → dernier rappel si séance non renseignée (ou msg neutre
                              avec boutons si repos) ; la journée reste ouverte
@@ -641,11 +643,11 @@ async def send_seance_msg(channel):
         await channel.send(content=content)
 
 
-async def build_semaine_response() -> str:
-    """Récap texte de toutes les séances de la semaine en cours (lundi → dimanche)."""
-    rows  = await asyncio.to_thread(get_rows)
+def lignes_semaine(rows, today: date):
+    """Une ligne par jour (lundi → dimanche) de la semaine qui contient `today`.
+    Partagé par !seance semaine et par le bloc du lundi matin.
+    Renvoie (lundi, dimanche, lignes)."""
     kmc   = km_jour_col(rows)
-    today = aujourdhui()
     week_start = today - datetime.timedelta(days=today.weekday())   # lundi
     week_end   = week_start + datetime.timedelta(days=6)
     nc    = notes_nico_col(rows)
@@ -673,12 +675,52 @@ async def build_semaine_response() -> str:
             if len(court) > 160:
                 court = court[:159] + "…"
             lines.append(f"　　📝 _{court}_")
+    return week_start, week_end, lines
+
+
+async def build_semaine_response() -> str:
+    """Récap texte de toutes les séances de la semaine en cours (lundi → dimanche)."""
+    rows = await asyncio.to_thread(get_rows)
+    week_start, week_end, lines = lignes_semaine(rows, aujourdhui())
     header = (f"📅 **Tes séances de la semaine du {week_start.strftime('%d/%m')} "
               f"au {week_end.strftime('%d/%m')}**")
     msg = header + "\n\n" + "\n".join(lines)
     if len(msg) > 1990:                      # filet de sécurité : Discord rejette au-delà de 2000
         msg = msg[:1989] + "…"
     return msg
+
+
+def decouper_message(texte: str, limite: int = 1900) -> list:
+    """Coupe un texte en messages Discord (plafond 2000 caractères), entre deux
+    lignes pour ne jamais casser un jour en deux. Seule une ligne à elle seule
+    plus longue que `limite` est coupée franchement."""
+    morceaux, courant = [], ""
+    for ligne in texte.split("\n"):
+        while len(ligne) > limite:
+            if courant:
+                morceaux.append(courant); courant = ""
+            morceaux.append(ligne[:limite]); ligne = ligne[limite:]
+        if courant and len(courant) + 1 + len(ligne) > limite:
+            morceaux.append(courant); courant = ligne
+        else:
+            courant = f"{courant}\n{ligne}" if courant else ligne
+    if courant:
+        morceaux.append(courant)
+    return morceaux
+
+
+async def envoyer_semaine_lundi(channel, rows):
+    """Lundi matin : le programme de la semaine à venir, jour par jour.
+
+    Contrairement à !seance semaine, jamais tronqué : 7 jours avec séance et
+    consigne du coach dépassent facilement 2000 caractères, et perdre le
+    dimanche en silence irait à l'encontre de l'objet du message. Au-delà, le
+    texte part en plusieurs messages."""
+    week_start, week_end, lines = lignes_semaine(rows, aujourdhui())
+    texte = (f"🗓️ **Ta semaine à venir : du {week_start.strftime('%d/%m')} "
+             f"au {week_end.strftime('%d/%m')}**\n\n" + "\n".join(lines))
+    for morceau in decouper_message(texte):
+        await channel.send(morceau)
 
 
 _tree_synced = False
@@ -966,6 +1008,16 @@ async def morning_reminder_task():
         await asyncio.to_thread(backfill_types, rows)   # remplit la col E (type) si vide
     except Exception as e:
         print(f"⚠️ Rappel matin (lecture sheet) : {e}"); return
+
+    # Lundi : le bloc de la semaine part AVANT le rappel du jour, dans la même
+    # tâche, pour que l'ordre soit garanti et que le rappel (avec ses boutons)
+    # reste le dernier message du salon. Une panne ici ne doit pas empêcher le
+    # rappel du jour.
+    if aujourdhui().weekday() == 0:
+        try:
+            await envoyer_semaine_lundi(channel, rows)
+        except Exception as e:
+            print(f"⚠️ Bloc de la semaine (lundi) : {e}")
 
     today_str = aujourdhui().isoformat()
     row_idx   = find_row(rows, today_str)
