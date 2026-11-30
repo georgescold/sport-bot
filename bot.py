@@ -572,6 +572,69 @@ def jour_du_message(interaction: discord.Interaction) -> date:
     return msg.created_at.astimezone(PARIS).date() if msg else aujourdhui()
 
 
+def date_du_message_coros(interaction: discord.Interaction) -> date:
+    """Extrait la date (DD/MM/YYYY) d'un message de synchro COROS, avec repli
+    sur jour_du_message(). Permet de commenter une sortie de la veille même si
+    la synchro a tourné le lendemain."""
+    msg = interaction.message
+    if msg and msg.content:
+        m = re.search(r"(\d{2})/(\d{2})/(\d{4})", msg.content)
+        if m:
+            try:
+                return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            except ValueError:
+                pass
+    return jour_du_message(interaction)
+
+
+class CorosRessentisModal(ui.Modal, title="📝 Tes ressentis (synchro COROS)"):
+    ressentis = ui.TextInput(
+        label="Ressentis, douleurs, remarques",
+        style=discord.TextStyle.paragraph,
+        placeholder="Ex: Bonnes jambes, un peu de raideur bas du dos sur la fin",
+        min_length=2, max_length=800)
+
+    def __init__(self, row_index: int, jour: date):
+        super().__init__()
+        self.row_index = row_index
+        self.jour      = jour
+
+    async def on_submit(self, interaction: discord.Interaction):
+        r = str(self.ressentis).strip()
+        rows = await asyncio.to_thread(get_rows)
+        existant = ""
+        if self.row_index < len(rows) and len(rows[self.row_index]) > COL_RESSENTIS:
+            existant = rows[self.row_index][COL_RESSENTIS].strip()
+        nouveau = f"{existant}\n\nRessentis : {r}" if existant else r
+        await asyncio.to_thread(write_cell, self.row_index, COL_RESSENTIS, nouveau)
+        date_fr = self.jour.strftime("%d/%m/%Y")
+        base_msg = (interaction.message.content.split("\n\nC'est déjà noté")[0]
+                    if interaction.message and interaction.message.content else f"⌚ Séance du {date_fr}")
+        await interaction.response.edit_message(
+            content=f"{base_msg}\n\n✅ **Ressentis ajoutés ({date_fr}) :** {r}",
+            view=None)
+
+
+class CorosRessentisView(ui.View):
+    """Vue persistante sur les notifications de synchro COROS : ajoute les
+    ressentis de Loys sans écraser les km/splits/FC déjà importés."""
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="📝 Ajouter mes ressentis", style=discord.ButtonStyle.primary,
+               custom_id="btn_coros_ressentis")
+    async def ajouter_ressentis(self, interaction: discord.Interaction, button: ui.Button):
+        jour = date_du_message_coros(interaction)
+        rows = await asyncio.to_thread(get_rows)
+        row_idx = find_row(rows, jour.isoformat())
+        if row_idx is None:
+            await interaction.response.send_message(
+                f"❌ Aucune ligne trouvée pour le {jour.strftime('%d/%m/%Y')} dans le planning.",
+                ephemeral=True)
+            return
+        await interaction.response.send_modal(CorosRessentisModal(row_idx, jour))
+
+
 async def programmer_seance_repos(interaction: discord.Interaction, jour: date,
                                   texte: str, typ: str, emoji: str):
     """Jour de repos : écrit dans la ligne de `jour` (le jour du message) la
@@ -894,6 +957,7 @@ async def on_ready():
     bot.add_view(SeanceView())
     bot.add_view(ReposView())
     bot.add_view(ChoixSeanceView())
+    bot.add_view(CorosRessentisView())
     if enzo:
         try:
             enzo.init(bot, prochain_run=next_routine_run)
