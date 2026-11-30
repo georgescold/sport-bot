@@ -421,20 +421,91 @@ def format_sheet_context(rows) -> str:
         lines.append(f"{date_s} | {jour} | Séance: {seance or '-'} | Type: {typ or '-'} | Ressentis: {ress or '-'} | Km: {km or '-'}")
     return "\n".join(lines[-60:])
 
-# ── GRAPHIQUE STRAVA-LIKE ─────────────────────────────────────────────────────
+# ── DONNÉES COROS (CHARGE D'ENTRAÎNEMENT & NIVEAU DE COURSE) ─────────────────
+COROS_SHEET   = "Suivi COROS"
+FITNESS_SHEET = "Fitness COROS"
+
+
+def get_coros_load_by_date() -> dict[str, float]:
+    """Somme la charge d'entraînement (col G de « Suivi COROS ») par date ISO.
+    Déduplique par Coros_ID pour ne jamais compter deux fois la même séance."""
+    try:
+        res = sheets_svc().spreadsheets().values().get(
+            spreadsheetId=SPREADSHEET_ID, range=f"'{COROS_SHEET}'!A:G").execute()
+        rows = res.get("values", [])
+    except Exception:
+        return {}
+    by_date: dict[str, float] = {}
+    seen_ids: set[str] = set()
+    for r in rows[1:]:
+        if len(r) < 7:
+            continue
+        d_iso     = r[0].strip()
+        direction = r[1].strip().lower()
+        cid       = r[2].strip()
+        statut    = r[4].strip().lower()
+        charge_s  = r[6].strip().replace(",", ".")
+        if direction not in ("import", "load") or statut != "done" or not charge_s:
+            continue
+        if cid:
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+        try:
+            val = float(charge_s)
+        except ValueError:
+            continue
+        if val > 0 and d_iso:
+            by_date[d_iso] = by_date.get(d_iso, 0.0) + val
+    return by_date
+
+
+def get_latest_fitness() -> dict | None:
+    """Dernier relevé EvoLab dans « Fitness COROS » (ou None si absent)."""
+    try:
+        res = sheets_svc().spreadsheets().values().get(
+            spreadsheetId=SPREADSHEET_ID, range=f"'{FITNESS_SHEET}'!A:J").execute()
+        rows = res.get("values", [])
+    except Exception:
+        return None
+    if len(rows) <= 1:
+        return None
+    r = rows[-1]
+    g = lambda i: r[i].strip() if len(r) > i else ""
+    return {
+        "date": g(0), "running_fitness": g(1), "vo2max": g(2),
+        "threshold_pace": g(3), "threshold_hr": g(4), "pred_10k": g(5),
+        "base_fitness": g(6), "load_impact": g(7), "recovery_status": g(8),
+    }
+
+
+def format_fitness_line(fit: dict | None) -> str:
+    """Ligne compacte du niveau COROS actuel pour le résumé hebdo / !stats."""
+    if not fit:
+        return ""
+    parts = []
+    if fit.get("running_fitness"): parts.append(f"🏅 Niveau : **{fit['running_fitness']}**")
+    if fit.get("vo2max"):          parts.append(f"🫁 VO2max : **{fit['vo2max']}**")
+    if fit.get("threshold_pace"):  parts.append(f"⚡ Seuil : **{fit['threshold_pace']}**")
+    if fit.get("pred_10k"):        parts.append(f"🎯 10 km : **{fit['pred_10k']}**")
+    return " · ".join(parts)
+
+
+# ── GRAPHIQUES STRAVA / COROS ─────────────────────────────────────────────────
 WEEKS_WINDOW = 13   # ~3 mois affichés (1 trimestre), 1 point = 1 semaine (vue type Strava)
 
 def get_weekly_data():
     rows  = get_rows()
     kmc   = km_jour_col(rows)
     tc    = type_seance_col(rows)
+    load_by_date = get_coros_load_by_date()
     today = aujourdhui()
     week_start = today - datetime.timedelta(days=today.weekday())   # lundi de la semaine en cours
     week_end   = week_start + datetime.timedelta(days=6)
+    prev_week  = week_start - datetime.timedelta(weeks=1)
 
-    # Agrège km + séances par semaine (clé = lundi) en IGNORANT les semaines futures :
-    # le planning contient des lignes à venir (km=0) qui sinon tirent la courbe à droite.
-    km_by_week, seances_by_week = {}, {}
+    # Agrège km + séances + charge COROS par semaine (clé = lundi) en IGNORANT les semaines futures.
+    km_by_week, seances_by_week, load_by_week = {}, {}, {}
     for row in rows[1:]:
         if not row or not row[0].strip(): continue
         try: d = date.fromisoformat(row[0].strip())
@@ -453,9 +524,21 @@ def get_weekly_data():
         if km_val > 0 or (not is_rest and (seance or ress)):
             seances_by_week[wk] = seances_by_week.get(wk, 0) + 1
 
-    data_weeks = sorted(km_by_week)     # semaines présentes dans le sheet (toutes ≤ semaine en cours)
-    this_week  = {"km": km_by_week.get(week_start, 0.0),
-                  "seances": seances_by_week.get(week_start, 0)}
+    for d_iso, val in load_by_date.items():
+        try: d = date.fromisoformat(d_iso)
+        except ValueError: continue
+        wk = d - datetime.timedelta(days=d.weekday())
+        if wk > week_start: continue
+        load_by_week[wk] = load_by_week.get(wk, 0.0) + val
+
+    data_weeks = sorted(set(km_by_week) | set(load_by_week))
+    this_week  = {
+        "km":          km_by_week.get(week_start, 0.0),
+        "prev_km":     km_by_week.get(prev_week, 0.0),
+        "seances":     seances_by_week.get(week_start, 0),
+        "charge":      load_by_week.get(week_start, 0.0),
+        "prev_charge": load_by_week.get(prev_week, 0.0),
+    }
     if not data_weeks:
         return [], this_week, week_start, week_end
 
@@ -465,43 +548,86 @@ def get_weekly_data():
     left  = max(data_weeks[0], right - datetime.timedelta(weeks=WEEKS_WINDOW - 1))
     sorted_weeks, wk = [], left
     while wk <= right:
-        sorted_weeks.append((wk, {"km": km_by_week.get(wk, 0.0),
-                                  "seances": seances_by_week.get(wk, 0),
-                                  "start": wk}))
+        sorted_weeks.append((wk, {
+            "km":      km_by_week.get(wk, 0.0),
+            "charge":  load_by_week.get(wk, 0.0),
+            "seances": seances_by_week.get(wk, 0),
+            "start":   wk,
+        }))
         wk += datetime.timedelta(weeks=1)
     return sorted_weeks, this_week, week_start, week_end
 
+
+def _draw_panel(ax, x, vals, color, unit, title, x_ticks, x_labels, show_x_labels=True):
+    BG = "#191919"; GRID = "#2a2a2a"
+    ax.set_facecolor(BG)
+    ax.fill_between(x, vals, color=color, alpha=0.22, zorder=1)
+    ax.plot(x, vals, color=color, linewidth=2.2, zorder=3)
+    ax.scatter(x, vals, color=color, s=38, zorder=4, edgecolors=BG, linewidths=1.5)
+    if vals:
+        peak_i = vals.index(max(vals))
+        if vals[peak_i] > 0:
+            suffix = f" {unit}" if unit else ""
+            ax.annotate(f"{vals[peak_i]:.0f}{suffix}", xy=(peak_i, vals[peak_i]),
+                        xytext=(0, 10), textcoords="offset points",
+                        ha="center", color="white", fontsize=9, fontweight="bold")
+        # Met en avant le dernier point (semaine en cours) si distinct du pic
+        last_i = len(vals) - 1
+        if last_i != peak_i and vals[last_i] > 0:
+            suffix = f" {unit}" if unit else ""
+            ax.annotate(f"{vals[last_i]:.0f}{suffix}", xy=(last_i, vals[last_i]),
+                        xytext=(0, 10), textcoords="offset points",
+                        ha="center", color="#cccccc", fontsize=8.5, fontweight="bold")
+    ax.set_title(title, loc="left", color="#e0e0e0", fontsize=11, fontweight="bold", pad=10)
+    ax.set_xticks(x_ticks)
+    if show_x_labels:
+        ax.set_xticklabels(x_labels, color="#888888", fontsize=10, fontweight="bold")
+        ax.tick_params(axis="x", length=0, pad=8)
+    else:
+        ax.set_xticklabels([])
+        ax.tick_params(axis="x", length=0)
+    max_v = max(vals) if vals and max(vals) > 0 else 10
+    ax.set_ylim(0, max_v * 1.28)
+    yticks = [0, round(max_v / 2), round(max_v)]
+    suffix = f" {unit}" if unit else ""
+    ax.set_yticks(yticks)
+    ax.set_yticklabels([f"{v}{suffix}" for v in yticks], color="#888888", fontsize=9)
+    ax.tick_params(axis="y", length=0)
+    ax.yaxis.grid(True, color=GRID, linewidth=0.8, zorder=0)
+    ax.xaxis.grid(False)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    ax.set_xlim(-0.5, len(x) - 0.5)
+
+
 def generate_chart(sorted_weeks) -> io.BytesIO:
-    labels = [data["start"] for _, data in sorted_weeks]
-    kms    = [data["km"]    for _, data in sorted_weeks]
-    x      = list(range(len(kms)))
+    """Graphique dark-mode : volume hebdo (km) en haut + charge COROS en bas
+    (2 panneaux alignés dès qu'au moins une charge existe, sinon 1 panneau km)."""
+    labels  = [data["start"]  for _, data in sorted_weeks]
+    kms     = [data["km"]     for _, data in sorted_weeks]
+    charges = [data.get("charge", 0.0) for _, data in sorted_weeks]
+    has_load = any(c > 0 for c in charges)
+    x = list(range(len(kms)))
     x_ticks, x_labels, last_month = [], [], None
     for i, d in enumerate(labels):
         if d.month != last_month:
             x_ticks.append(i); x_labels.append(MOIS_ABBR[d.month]); last_month = d.month
-    BG = "#191919"; ORANGE = "#FC4C02"; GRID = "#2a2a2a"
-    fig, ax = plt.subplots(figsize=(11, 4.5))
-    fig.patch.set_facecolor(BG); ax.set_facecolor(BG)
-    ax.fill_between(x, kms, color=ORANGE, alpha=0.22, zorder=1)
-    ax.plot(x, kms, color=ORANGE, linewidth=2.2, zorder=3)
-    ax.scatter(x, kms, color=ORANGE, s=38, zorder=4, edgecolors=BG, linewidths=1.5)
-    if kms:
-        peak_i = kms.index(max(kms))
-        if kms[peak_i] > 0:
-            ax.annotate(f"{kms[peak_i]:.0f} km", xy=(peak_i, kms[peak_i]),
-                        xytext=(0, 10), textcoords="offset points",
-                        ha="center", color="white", fontsize=9, fontweight="bold")
-    ax.set_xticks(x_ticks); ax.set_xticklabels(x_labels, color="#888888", fontsize=10, fontweight="bold")
-    ax.tick_params(axis="x", length=0, pad=8)
-    max_km = max(kms) if kms else 10
-    ax.set_ylim(0, max_km * 1.25)
-    yticks = [0, round(max_km / 2), round(max_km)]
-    ax.set_yticks(yticks); ax.set_yticklabels([f"{v} km" for v in yticks], color="#888888", fontsize=9)
-    ax.tick_params(axis="y", length=0)
-    ax.yaxis.grid(True, color=GRID, linewidth=0.8, zorder=0); ax.xaxis.grid(False)
-    for spine in ax.spines.values(): spine.set_visible(False)
-    ax.set_xlim(-0.5, len(x) - 0.5)
-    plt.tight_layout(pad=1.5)
+
+    BG = "#191919"; ORANGE = "#FC4C02"; CYAN = "#00D2D3"
+    if has_load:
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 7.2), sharex=False)
+        fig.patch.set_facecolor(BG)
+        _draw_panel(ax1, x, kms, ORANGE, "km", "Volume hebdomadaire (km)",
+                    x_ticks, x_labels, show_x_labels=False)
+        _draw_panel(ax2, x, charges, CYAN, "", "Charge d'entraînement hebdomadaire (COROS)",
+                    x_ticks, x_labels, show_x_labels=True)
+    else:
+        fig, ax1 = plt.subplots(figsize=(11, 4.5))
+        fig.patch.set_facecolor(BG)
+        _draw_panel(ax1, x, kms, ORANGE, "km", "Volume hebdomadaire (km)",
+                    x_ticks, x_labels, show_x_labels=True)
+
+    plt.tight_layout(pad=1.6, h_pad=2.0)
     buf = io.BytesIO()
     plt.savefig(buf, format="png", dpi=150, facecolor=BG)
     plt.close(fig); buf.seek(0)
@@ -860,7 +986,7 @@ async def send_seance_msg(channel):
         await channel.send(content=content)
 
 
-def lignes_semaine(rows, today: date):
+def lignes_semaine(rows, today: date, load_by_date: dict[str, float] | None = None):
     """Une ligne par jour (lundi → dimanche) de la semaine qui contient `today`.
     Partagé par !seance semaine et par le bloc du lundi matin.
     Renvoie (lundi, dimanche, lignes)."""
@@ -869,22 +995,28 @@ def lignes_semaine(rows, today: date):
     week_start = today - datetime.timedelta(days=today.weekday())   # lundi
     week_end   = week_start + datetime.timedelta(days=6)
     nc    = notes_nico_col(rows)
+    load_by_date = load_by_date or {}
     by_date = {row[0].strip(): row for row in rows[1:] if row and row[0].strip()}
     lines = []
     for i in range(7):
         d       = week_start + datetime.timedelta(days=i)
-        row     = by_date.get(d.isoformat())
+        d_iso   = d.isoformat()
+        row     = by_date.get(d_iso)
         jour_fr = JOURS_FR[d.strftime("%A")]
         seance  = row[COL_SEANCE].strip() if row and len(row) > COL_SEANCE else ""
         typ     = row[tc].strip()         if row and len(row) > tc         else ""
         km      = row[kmc].strip()        if row and len(row) > kmc        else ""
+        charge  = load_by_date.get(d_iso, 0.0)
         texte   = seance_texte(seance, typ)
         if not texte:
             body = "_rien de programmé_"
         elif est_repos(seance, typ):
             body = f"{texte} 😴"
         else:
-            body = f"{texte} (✅ {km} km)" if km else texte
+            badges = []
+            if km:     badges.append(f"✅ {km} km")
+            if charge: badges.append(f"⚡ {round(charge)}")
+            body = f"{texte} ({' · '.join(badges)})" if badges else texte
         marker = "👉 " if d == today else ""
         lines.append(f"{marker}**{jour_fr} {d.strftime('%d/%m')}** : {body}")
         # Note du coach en version compacte : sur 7 jours, les notes intégrales
@@ -901,7 +1033,8 @@ def lignes_semaine(rows, today: date):
 async def build_semaine_response() -> str:
     """Récap texte de toutes les séances de la semaine en cours (lundi → dimanche)."""
     rows = await asyncio.to_thread(get_rows)
-    week_start, week_end, lines = lignes_semaine(rows, aujourdhui())
+    load = await asyncio.to_thread(get_coros_load_by_date)
+    week_start, week_end, lines = lignes_semaine(rows, aujourdhui(), load)
     header = (f"📅 **Tes séances de la semaine du {week_start.strftime('%d/%m')} "
               f"au {week_end.strftime('%d/%m')}**")
     msg = header + "\n\n" + "\n".join(lines)
@@ -1180,27 +1313,63 @@ async def before_evening():
     await bot.wait_until_ready()
 
 
+async def build_weekly_summary(is_sunday: bool = True):
+    """Construit (texte, BytesIO_png) du bilan hebdo (km + charge COROS + niveau)."""
+    sorted_weeks, this_week, week_start, week_end = await asyncio.to_thread(get_weekly_data)
+    fit = await asyncio.to_thread(get_latest_fitness)
+
+    km     = this_week["km"]
+    nb     = this_week["seances"]
+    charge = this_week["charge"]
+    prev_c = this_week["prev_charge"]
+    debut  = week_start.strftime("%d/%m")
+    fin    = week_end.strftime("%d/%m")
+
+    lignes = [
+        f"📊 **Résumé de la semaine du {debut} au {fin}**",
+        "",
+        f"🏃 **{km:.1f} km** parcourus cette semaine",
+    ]
+    if charge > 0:
+        delta_txt = ""
+        if prev_c > 0:
+            diff = round(charge - prev_c)
+            signe = "+" if diff >= 0 else ""
+            delta_txt = f" ({signe}{diff} vs sem. dernière)"
+        lignes.append(f"⚡ **{round(charge)}** de charge d'entraînement COROS{delta_txt}")
+    lignes.append(f"✅ **{nb} séance(s)** réalisée(s)")
+
+    fit_line = format_fitness_line(fit)
+    if fit_line:
+        lignes.extend(["", fit_line])
+    if is_sunday:
+        lignes.extend(["", f"<@{DISCORD_USER_ID}> Belle semaine, continue comme ça ! 💪"])
+
+    buf = await asyncio.to_thread(generate_chart, sorted_weeks)
+    return "\n".join(lignes), buf
+
+
+@bot.command(name="stats", aliases=["charge", "bilan"])
+async def cmd_stats(ctx):
+    """!stats / !charge / !bilan → graphiques km + charge COROS + niveau de course."""
+    if salon_de(ctx) != "loys":
+        return
+    try: await ctx.message.delete()
+    except: pass
+    texte, buf = await build_weekly_summary(is_sunday=False)
+    await ctx.channel.send(content=texte, file=discord.File(buf, filename="progression_hebdo.png"))
+
+
 # ── TÂCHE 2 : RÉSUMÉ HEBDO (dimanche 21h) ────────────────────────────────────
 @tasks.loop(time=datetime.time(hour=21, minute=0, tzinfo=PARIS))
 async def weekly_summary_task():
-    """Dimanche à 21h → résumé semaine + graphique progression."""
+    """Dimanche à 21h → résumé semaine + graphiques km & charge COROS + niveau."""
     if aujourdhui().weekday() != 6: return
     channel = bot.get_channel(DISCORD_CHANNEL_ID)
     if not channel: return
 
-    sorted_weeks, this_week, week_start, week_end = await asyncio.to_thread(get_weekly_data)
-    km    = this_week["km"]
-    nb    = this_week["seances"]
-    debut = week_start.strftime("%d/%m")
-    fin   = week_end.strftime("%d/%m")
-
-    texte = (f"📊 **Résumé de la semaine du {debut} au {fin}**\n\n"
-             f"🏃 **{km:.1f} km** parcourus cette semaine\n"
-             f"✅ **{nb} séance(s)** réalisée(s)\n\n"
-             f"<@{DISCORD_USER_ID}> Belle semaine, continue comme ça ! 💪")
-
-    buf  = await asyncio.to_thread(generate_chart, sorted_weeks)
-    file = discord.File(buf, filename="progression_km.png")
+    texte, buf = await build_weekly_summary(is_sunday=True)
+    file = discord.File(buf, filename="progression_hebdo.png")
     await channel.send(content=texte, file=file)
 
 
