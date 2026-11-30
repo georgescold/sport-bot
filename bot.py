@@ -30,6 +30,7 @@ import os, re, json, asyncio, io, datetime
 from datetime import date
 from zoneinfo import ZoneInfo
 
+import requests
 import discord
 from discord.ext import commands, tasks
 from discord import ui
@@ -54,7 +55,19 @@ SPREADSHEET_ID     = os.environ["SPREADSHEET_ID"]
 SHEET_NAME         = "Données Loys"  # NE JAMAIS écrire dans "Données Nico"
 SA_JSON            = os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]
 
+# Déclenchement immédiat (API trigger) de la routine cloud Claude Code pour
+# pousser une séance muscu / synchroniser COROS sans attendre le prochain cron.
+CLAUDE_ROUTINE_FIRE_URL = os.environ.get(
+    "CLAUDE_ROUTINE_FIRE_URL",
+    "https://api.anthropic.com/v1/claude_code/routines/trig_01BZnoPyeS64T9x7ajAvpdZD/fire",
+).strip()
+CLAUDE_ROUTINE_TOKEN = os.environ.get("CLAUDE_ROUTINE_TOKEN", "").strip()
+CLAUDE_ROUTINE_BETA  = os.environ.get(
+    "CLAUDE_ROUTINE_BETA", "experimental-cc-routine-2026-04-01"
+).strip()
+
 PARIS = ZoneInfo("Europe/Paris")
+UTC   = ZoneInfo("UTC")
 
 def aujourdhui() -> date:
     """Le jour vécu à Paris, pas celui du serveur. Railway tourne en UTC : entre
@@ -338,10 +351,69 @@ def seance_texte(seance: str, type_seance: str = "") -> str:
     return f"Repos course + {extras_fmt}" if a_repos else extras_fmt
 
 
-def bloc_seance(seance: str, type_seance: str = "") -> str:
-    """Bloc cité Discord de la séance du jour (col C + compléments col E mis en avant)."""
+def a_muscu(seance: str, type_seance: str = "") -> bool:
+    """True si la journée comporte de la musculation / renfo (col E ou col C)."""
+    s_low = (seance or "").strip().lower()
+    if "non réalisée" in s_low and not any(
+        t.lower().startswith(("muscu", "renfo")) for t in tags_type(type_seance)
+    ):
+        return False
+    if any(t.lower().startswith(("muscu", "renfo")) for t in tags_type(type_seance)):
+        return True
+    return ("muscu" in s_low or "renfo" in s_low) and "non réalisée" not in s_low
+
+
+def a_course(seance: str, type_seance: str = "") -> bool:
+    """True si la journée comporte une séance de course à pied (indépendant de la muscu)."""
+    s = (seance or "").strip()
+    if any(t.lower() in _TYPES_COURSE for t in tags_type(type_seance)):
+        return True
+    return bool(s) and not _est_libelle_repos(s) and seance_type(s) == "Footing"
+
+
+def _ressentis_course_present(ressentis: str) -> bool:
+    """True s'il existe des ressentis hors blocs « 💪 ... » (musculation)."""
+    for bloc in (ressentis or "").split("\n\n"):
+        b = bloc.strip()
+        if b and not b.startswith("💪"):
+            return True
+    return False
+
+
+def _format_bloc_muscu(muscu_entry: dict | None, show_hint: bool = True) -> list[str]:
+    """Lignes Discord citées pour la partie musculation (séparée de la course)."""
+    if not muscu_entry:
+        return ["> 💪 **+ Musculation** _(clique sur « Prévoir ma muscu » pour la planifier)_"] if show_hint else []
+    nom = muscu_entry.get("nom") or "Musculation"
+    prog = (muscu_entry.get("programme") or "").strip()
+    st_s = (muscu_entry.get("statut_seance") or "").lower()
+    st_c = (muscu_entry.get("statut_coros") or "").lower()
+    if st_s == "done":
+        badge = "✅ faite"
+    elif st_s == "skipped":
+        badge = "❌ non réalisée"
+    elif st_c == "done":
+        badge = "⌚ planifiée COROS"
+    elif st_c == "pending":
+        badge = "⏳ synchro COROS en cours"
+    elif st_c == "manual_only":
+        badge = "📋 notée (à lancer sur montre)"
+    else:
+        badge = "📋 prévue"
+    lignes = [f"> 💪 **Musculation : {nom}** _({badge})_"]
+    if prog:
+        extrait = prog if len(prog) <= 450 else prog[:449] + "…"
+        for ln in extrait.splitlines():
+            if ln.strip():
+                lignes.append(f"> 　{ln.strip()}")
+    return lignes
+
+
+def bloc_seance(seance: str, type_seance: str = "", muscu_entry: dict | None = None) -> str:
+    """Bloc cité Discord de la séance du jour (col C + compléments col E + détail muscu séparé)."""
     s = (seance or "").strip()
     extras = complements_type(s, type_seance)
+    has_m = a_muscu(s, type_seance) or (muscu_entry is not None)
     lignes = []
     if s and not (extras and _est_libelle_repos(s)):
         if "\n" in s:
@@ -349,14 +421,27 @@ def bloc_seance(seance: str, type_seance: str = "") -> str:
         else:
             lignes.append(f"> **{s}**")
         for tag in extras:
+            if tag.lower().startswith(("muscu", "renfo")):
+                continue   # affiché via le bloc muscu dédié juste en dessous
             lignes.append(f"> {_emoji_complement(tag)} **+ {tag}**")
+        if has_m and a_course(s, type_seance):
+            lignes.extend(_format_bloc_muscu(muscu_entry, show_hint=True))
+        elif muscu_entry and not a_course(s, type_seance):
+            lignes = _format_bloc_muscu(muscu_entry, show_hint=False)
         return "\n".join(lignes)
-    if extras:
-        a_repos = _est_libelle_repos(s) or any(
-            t.lower() == "repos" for t in tags_type(type_seance)
-        )
-        corps = " + ".join(f"{_emoji_complement(t)} **{t}**" for t in extras)
-        return f"> {corps}" + (" _(repos course)_" if a_repos else "")
+    if extras or muscu_entry:
+        other_extras = [t for t in extras if not t.lower().startswith(("muscu", "renfo"))]
+        if has_m:
+            lignes.extend(_format_bloc_muscu(muscu_entry, show_hint=True))
+        for tag in other_extras:
+            lignes.append(f"> {_emoji_complement(tag)} **+ {tag}**")
+        if lignes:
+            a_repos = _est_libelle_repos(s) or any(
+                t.lower() == "repos" for t in tags_type(type_seance)
+            )
+            if a_repos:
+                lignes[0] += " _(repos course)_"
+            return "\n".join(lignes)
     return f"> **{s}**" if s else ""
 
 
@@ -406,6 +491,29 @@ def parse_date(text):
         if mo: return f"{y}-{mo:02d}-{int(m.group(1)):02d}"
     return None
 
+
+def parse_date_souple(text: str) -> date | None:
+    """Accepte une date explicite OU 'aujourd'hui', 'demain', ou un jour de la semaine."""
+    t = (text or "").strip().lower()
+    if not t:
+        return None
+    today = aujourdhui()
+    if t in ("ajd", "aujourd'hui", "aujourdhui", "today"):
+        return today
+    if t in ("demain", "tomorrow"):
+        return today + datetime.timedelta(days=1)
+    if t in JOUR_TO_WD:
+        target_wd = JOUR_TO_WD[t]
+        delta = (target_wd - today.weekday()) % 7
+        return today + datetime.timedelta(days=delta)
+    iso = parse_date(t)
+    if iso:
+        try:
+            return date.fromisoformat(iso)
+        except ValueError:
+            return None
+    return None
+
 def format_sheet_context(rows) -> str:
     lines = []
     kmc = km_jour_col(rows)
@@ -421,9 +529,192 @@ def format_sheet_context(rows) -> str:
         lines.append(f"{date_s} | {jour} | Séance: {seance or '-'} | Type: {typ or '-'} | Ressentis: {ress or '-'} | Km: {km or '-'}")
     return "\n".join(lines[-60:])
 
-# ── DONNÉES COROS (CHARGE D'ENTRAÎNEMENT & NIVEAU DE COURSE) ─────────────────
+# ── DONNÉES COROS (CHARGE D'ENTRAÎNEMENT, NIVEAU & MUSCULATION MULTI-ACTIVITÉ) ─
 COROS_SHEET   = "Suivi COROS"
 FITNESS_SHEET = "Fitness COROS"
+MUSCU_SHEET   = "Musculation"
+LIB_SHEET     = "Biblio COROS"
+
+MUSCU_HEADERS = [
+    "Date", "Nom", "Programme", "Coros_Workout_ID", "Statut_COROS",
+    "Statut_Seance", "Ressentis", "Charge_COROS", "Timestamp",
+]
+
+
+def ensure_muscu_sheet(svc=None):
+    svc = svc or sheets_svc()
+    meta = svc.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()
+    titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
+    if MUSCU_SHEET not in titles:
+        svc.spreadsheets().batchUpdate(
+            spreadsheetId=SPREADSHEET_ID,
+            body={"requests": [{"addSheet": {"properties": {"title": MUSCU_SHEET}}}]},
+        ).execute()
+        svc.spreadsheets().values().update(
+            spreadsheetId=SPREADSHEET_ID,
+            range=f"'{MUSCU_SHEET}'!A1:I1",
+            valueInputOption="RAW",
+            body={"values": [MUSCU_HEADERS]},
+        ).execute()
+
+
+def get_muscu_by_date() -> dict[str, dict]:
+    """Lit l'onglet « Musculation » et retourne {date_iso: {...}} (jamais bloquant)."""
+    try:
+        res = sheets_svc().spreadsheets().values().get(
+            spreadsheetId=SPREADSHEET_ID, range=f"'{MUSCU_SHEET}'!A:I").execute()
+        rows = res.get("values", [])
+    except Exception:
+        return {}
+    out: dict[str, dict] = {}
+    for i, r in enumerate(rows[1:], start=2):
+        if not r or not r[0].strip():
+            continue
+        g = lambda idx: r[idx].strip() if len(r) > idx else ""
+        out[g(0)] = {
+            "row_num": i,
+            "date": g(0),
+            "nom": g(1),
+            "programme": g(2),
+            "coros_workout_id": g(3),
+            "statut_coros": g(4),
+            "statut_seance": g(5),
+            "ressentis": g(6),
+            "charge_coros": g(7),
+            "timestamp": g(8),
+        }
+    return out
+
+
+def upsert_muscu_entry(
+    date_iso: str,
+    nom: str = None,
+    programme: str = None,
+    coros_workout_id: str = None,
+    statut_coros: str = None,
+    statut_seance: str = None,
+    ressentis_append: str = None,
+) -> dict:
+    """Crée ou met à jour l'entrée musculation du jour dans « Musculation » sans
+    JAMAIS toucher la séance course (col C) ni les km (col H) de « Données Loys »."""
+    svc = sheets_svc()
+    ensure_muscu_sheet(svc)
+    res = svc.spreadsheets().values().get(
+        spreadsheetId=SPREADSHEET_ID, range=f"'{MUSCU_SHEET}'!A:I").execute()
+    rows = res.get("values", [])
+    ts = datetime.datetime.now(PARIS).strftime("%Y-%m-%d %H:%M")
+
+    found_row = None
+    for i, r in enumerate(rows[1:], start=2):
+        if r and r[0].strip() == date_iso:
+            found_row = i
+
+    if found_row:
+        cur = list(rows[found_row - 1])
+        while len(cur) < len(MUSCU_HEADERS):
+            cur.append("")
+        if nom is not None:              cur[1] = nom.strip()
+        if programme is not None:        cur[2] = programme.strip()
+        if coros_workout_id is not None: cur[3] = coros_workout_id.strip()
+        if statut_coros is not None:     cur[4] = statut_coros.strip()
+        if statut_seance is not None:    cur[5] = statut_seance.strip()
+        if ressentis_append:
+            prev_r = cur[6].strip()
+            cur[6] = f"{prev_r}\n\n{ressentis_append.strip()}" if prev_r else ressentis_append.strip()
+        cur[8] = ts
+        svc.spreadsheets().values().update(
+            spreadsheetId=SPREADSHEET_ID,
+            range=f"'{MUSCU_SHEET}'!A{found_row}:I{found_row}",
+            valueInputOption="RAW",
+            body={"values": [cur[:len(MUSCU_HEADERS)]]},
+        ).execute()
+        row_vals = cur
+    else:
+        row_vals = [
+            date_iso,
+            (nom or "Musculation").strip(),
+            (programme or "").strip(),
+            (coros_workout_id or "").strip(),
+            (statut_coros or "pending").strip(),
+            (statut_seance or "planned").strip(),
+            (ressentis_append or "").strip(),
+            "",
+            ts,
+        ]
+        svc.spreadsheets().values().append(
+            spreadsheetId=SPREADSHEET_ID,
+            range=f"'{MUSCU_SHEET}'!A:I",
+            valueInputOption="RAW",
+            insertDataOption="INSERT_ROWS",
+            body={"values": [row_vals]},
+        ).execute()
+
+    return {
+        "date": row_vals[0], "nom": row_vals[1], "programme": row_vals[2],
+        "coros_workout_id": row_vals[3], "statut_coros": row_vals[4],
+        "statut_seance": row_vals[5], "ressentis": row_vals[6],
+        "charge_coros": row_vals[7], "timestamp": row_vals[8],
+    }
+
+
+def get_coros_strength_library() -> list[dict]:
+    """Liste les modèles musculation synchronisés depuis la bibliothèque COROS."""
+    try:
+        res = sheets_svc().spreadsheets().values().get(
+            spreadsheetId=SPREADSHEET_ID, range=f"'{LIB_SHEET}'!A:D").execute()
+        rows = res.get("values", [])
+    except Exception:
+        return []
+    items = []
+    for r in rows[1:]:
+        if len(r) >= 2 and r[0].strip() and r[1].strip():
+            items.append({
+                "workout_id": r[0].strip(),
+                "nom": r[1].strip(),
+                "sport": r[2].strip() if len(r) > 2 else "Strength",
+            })
+    return items
+
+
+def _append_donnees_ressentis(row_index: int, texte: str, rows: list | None = None):
+    """Ajoute `texte` en col F (Ressentis) sans écraser le contenu existant
+    (splits COROS de la course, autre activité du même jour…)."""
+    t = (texte or "").strip()
+    if not t:
+        return
+    rows = rows if rows is not None else get_rows()
+    existant = ""
+    if row_index < len(rows) and len(rows[row_index]) > COL_RESSENTIS:
+        existant = rows[row_index][COL_RESSENTIS].strip()
+    nouveau = f"{existant}\n\n{t}" if existant else t
+    write_cell(row_index, COL_RESSENTIS, nouveau)
+
+
+def fire_claude_routine(context_text: str) -> tuple[bool, str]:
+    """Déclenche immédiatement la routine cloud Claude Code via son API Trigger
+    pour pousser une séance muscu / synchroniser COROS sans attendre le cron."""
+    if not CLAUDE_ROUTINE_TOKEN or not CLAUDE_ROUTINE_FIRE_URL:
+        return False, "not_configured"
+    headers = {
+        "Authorization": f"Bearer {CLAUDE_ROUTINE_TOKEN}",
+        "anthropic-beta": CLAUDE_ROUTINE_BETA,
+        "anthropic-version": "2023-06-01",
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = requests.post(
+            CLAUDE_ROUTINE_FIRE_URL,
+            headers=headers,
+            json={"text": context_text},
+            timeout=12,
+        )
+        if resp.ok:
+            return True, "ok"
+        print(f"⚠️ Trigger API routine ({resp.status_code}) : {resp.text[:200]}")
+        return False, f"HTTP {resp.status_code}"
+    except Exception as e:
+        print(f"⚠️ Trigger API routine exception : {e}")
+        return False, str(e)
 
 
 def get_coros_load_by_date() -> dict[str, float]:
@@ -445,7 +736,7 @@ def get_coros_load_by_date() -> dict[str, float]:
         cid       = r[2].strip()
         statut    = r[4].strip().lower()
         charge_s  = r[6].strip().replace(",", ".")
-        if direction not in ("import", "load") or statut != "done" or not charge_s:
+        if direction not in ("import", "import_strength", "load") or statut != "done" or not charge_s:
             continue
         if cid:
             if cid in seen_ids:
@@ -642,25 +933,35 @@ class RessentisModal(ui.Modal, title="🏃 Ta séance du jour"):
     km = ui.TextInput(label="Kilomètres réalisés",
         placeholder="Ex: 5.2", min_length=1, max_length=10)
 
-    def __init__(self, row_index, km_col=COL_KM_JOUR, jour: date = None, default_km: str = None):
+    def __init__(self, row_index, km_col=COL_KM_JOUR, jour: date = None,
+                 default_km: str = None, multi: bool = False):
         super().__init__()
         self.row_index = row_index
         self.km_col    = km_col   # colonne km_journee résolue par en-tête
         self.jour      = jour
+        self.multi     = multi
         if default_km is not None:
             self.km.default = default_km
 
     async def on_submit(self, interaction: discord.Interaction):
-        r = str(self.ressentis); k = str(self.km).replace(",", ".")
-        await asyncio.to_thread(write_cell, self.row_index, COL_RESSENTIS, r)
+        r = str(self.ressentis).strip(); k = str(self.km).strip().replace(",", ".")
+        await interaction.response.defer()
+        await asyncio.to_thread(_append_donnees_ressentis, self.row_index, r)
         await asyncio.to_thread(write_cell, self.row_index, self.km_col, k, True)
         quand = ""
         if self.jour and self.jour != aujourdhui():     # rattrapage d'un oubli
             quand = f" pour ta séance de {JOURS_FR[self.jour.strftime('%A')].lower()} {self.jour.strftime('%d/%m')}"
-        await interaction.response.edit_message(
-            content=(f"<@{DISCORD_USER_ID}> Super, c'est noté{quand} ! 🎉\n"
-                     f"**Ressentis :** {r}\n**Km :** {k} km\nBravo pour la séance ! 🏃‍♂️🔥"),
-            view=None)
+        if self.multi:
+            # Multi-activité : on conserve le message initial pour que la muscu reste gérable
+            await interaction.followup.send(
+                content=(f"🏃✅ <@{DISCORD_USER_ID}> Course notée{quand} ! 🎉\n"
+                         f"**Ressentis :** {r}\n**Km :** {k} km\n"
+                         f"_Ta musculation du jour reste indépendante._"))
+        else:
+            await interaction.edit_original_response(
+                content=(f"<@{DISCORD_USER_ID}> Super, c'est noté{quand} ! 🎉\n"
+                         f"**Ressentis :** {r}\n**Km :** {k} km\nBravo pour la séance ! 🏃‍♂️🔥"),
+                view=None)
 
 
 # ── CE QUI A ÉTÉ ANNONCÉ SUR DISCORD AUJOURD'HUI ─────────────────────────────
@@ -699,9 +1000,9 @@ def jour_du_message(interaction: discord.Interaction) -> date:
 
 
 def date_du_message_coros(interaction: discord.Interaction) -> date:
-    """Extrait la date (DD/MM/YYYY) d'un message de synchro COROS, avec repli
-    sur jour_du_message(). Permet de commenter une sortie de la veille même si
-    la synchro a tourné le lendemain."""
+    """Extrait la date (DD/MM/YYYY) d'un message (synchro COROS, !muscu, rappel),
+    avec repli sur jour_du_message(). Permet de commenter une sortie de la veille
+    ou de planifier une séance future depuis !muscu <date>."""
     msg = interaction.message
     if msg and msg.content:
         m = re.search(r"(\d{2})/(\d{2})/(\d{4})", msg.content)
@@ -761,15 +1062,391 @@ class CorosRessentisView(ui.View):
         await interaction.response.send_modal(CorosRessentisModal(row_idx, jour))
 
 
+class CorosMuscuRessentisModal(ui.Modal, title="💪 Tes ressentis muscu (COROS)"):
+    ressentis = ui.TextInput(
+        label="Ressentis, charges, remarques muscu",
+        style=discord.TextStyle.paragraph,
+        placeholder="Ex: Bonnes sensations sur le DC 4x10, léger tiraillement épaule",
+        min_length=2, max_length=800)
+
+    def __init__(self, jour: date):
+        super().__init__()
+        self.jour = jour
+
+    async def on_submit(self, interaction: discord.Interaction):
+        r = str(self.ressentis).strip()
+        date_iso = self.jour.isoformat()
+        date_fr = self.jour.strftime("%d/%m/%Y")
+        await interaction.response.defer()
+        await asyncio.to_thread(
+            upsert_muscu_entry, date_iso, statut_seance="done",
+            ressentis_append=f"Ressentis : {r}",
+        )
+        rows = await asyncio.to_thread(get_rows)
+        row_idx = find_row(rows, date_iso)
+        if row_idx is not None:
+            await asyncio.to_thread(_append_donnees_ressentis, row_idx, f"💪 Ressentis muscu : {r}", rows)
+        base_msg = (interaction.message.content.split("\n\nNotée séparément")[0]
+                    if interaction.message and interaction.message.content else f"💪⌚ Muscu du {date_fr}")
+        await interaction.edit_original_response(
+            content=f"{base_msg}\n\n✅ **Ressentis muscu ajoutés ({date_fr}) :** {r}",
+            view=None)
+
+
+class CorosMuscuRessentisView(ui.View):
+    """Vue persistante sur les notifications d'import COROS musculation."""
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="📝 Ajouter mes ressentis muscu", style=discord.ButtonStyle.primary,
+               custom_id="btn_coros_muscu_ressentis")
+    async def ajouter_ressentis_muscu(self, interaction: discord.Interaction, button: ui.Button):
+        jour = date_du_message_coros(interaction)
+        await interaction.response.send_modal(CorosMuscuRessentisModal(jour))
+
+
+def _sync_status_line(fired: bool, reason: str) -> str:
+    """Ligne claire sur l'envoi COROS (immédiat via API trigger ou prochain cron)."""
+    if fired:
+        return "⌚ **Envoi vers COROS lancé immédiatement** (résultat sur Discord dans ~20–30 s) !"
+    run = int(next_routine_run().timestamp())
+    if reason == "not_configured":
+        return (f"⏳ **Synchro COROS prévue au prochain passage** : <t:{run}:t> (<t:{run}:R>).\n"
+                f"_Astuce : ajoute `CLAUDE_ROUTINE_TOKEN` sur Railway pour un envoi instantané._")
+    return (f"⚠️ Déclenchement immédiat indisponible ({reason}) — "
+            f"synchro COROS au prochain passage : <t:{run}:t> (<t:{run}:R>).")
+
+
+class PlanifMuscuModal(ui.Modal, title="💪 Prévoir ma séance de muscu"):
+    """Planifie la musculation du jour (ou d'une date cible) dans l'onglet « Musculation »
+    SANS jamais écraser la séance course de Nico dans « Données Loys », puis déclenche
+    la synchro COROS immédiate."""
+    nom = ui.TextInput(
+        label="Nom de la séance (ou modèle COROS)",
+        placeholder="Ex: Haut du corps, Renfo coureur, Full body",
+        min_length=2, max_length=100)
+    programme = ui.TextInput(
+        label="Exercices / détails (optionnel)",
+        style=discord.TextStyle.paragraph,
+        placeholder="Ex: Gainage 3x1'30, DC barre 4x10 (3'), Tractions 4x8, Fentes 3x10",
+        required=False, max_length=1000)
+
+    def __init__(self, jour: date, default_nom: str = "", default_prog: str = ""):
+        super().__init__()
+        self.jour = jour
+        if default_nom:
+            self.nom.default = default_nom[:100]
+        if default_prog:
+            self.programme.default = default_prog[:1000]
+
+    async def on_submit(self, interaction: discord.Interaction):
+        nom_txt = str(self.nom).strip()
+        prog_txt = str(self.programme).strip()
+        date_iso = self.jour.isoformat()
+        date_fr = f"{JOURS_FR[self.jour.strftime('%A')]} {self.jour.strftime('%d/%m/%Y')}"
+
+        await interaction.response.defer()
+        await asyncio.to_thread(
+            upsert_muscu_entry, date_iso,
+            nom=nom_txt, programme=prog_txt,
+            coros_workout_id="", statut_coros="pending", statut_seance="planned",
+        )
+        fired, reason = await asyncio.to_thread(
+            fire_claude_routine,
+            f"SYNC_MUSCU_IMMEDIAT date={date_iso} nom={nom_txt} (ne pas toucher la course du jour)",
+        )
+        prog_bloc = ""
+        if prog_txt:
+            prog_bloc = "\n" + "\n".join(f"> {l}" for l in prog_txt.splitlines() if l.strip())
+        await interaction.followup.send(
+            content=(
+                f"💪 <@{DISCORD_USER_ID}> **Musculation prévue pour {date_fr} :** **{nom_txt}**"
+                f"{prog_bloc}\n\n"
+                f"{_sync_status_line(fired, reason)}\n"
+                f"_Enregistrée dans l'onglet `Musculation` — ta course du jour reste intacte._"
+            )
+        )
+
+
+class ChoixBiblioMuscuView(ui.View):
+    """Sélecteur éphémère affiché quand la bibliothèque COROS contient des séances
+    musculation prêtes à être planifiées en 1 clic sur la montre."""
+    def __init__(self, jour: date, lib_items: list[dict], existing: dict | None = None):
+        super().__init__(timeout=180)
+        self.jour = jour
+        self.lib_by_id = {it["workout_id"]: it["nom"] for it in lib_items[:25]}
+        self.existing = existing
+
+        options = [
+            discord.SelectOption(label=it["nom"][:100], value=it["workout_id"])
+            for it in lib_items[:25]
+        ]
+        sel = ui.Select(
+            placeholder="⌚ Choisir une séance de ta bibliothèque COROS…",
+            options=options, min_values=1, max_values=1,
+        )
+        sel.callback = self._on_select
+        self.add_item(sel)
+
+    async def _on_select(self, interaction: discord.Interaction):
+        wid = interaction.data["values"][0]
+        nom = self.lib_by_id.get(wid, "Musculation")
+        date_iso = self.jour.isoformat()
+        date_fr = f"{JOURS_FR[self.jour.strftime('%A')]} {self.jour.strftime('%d/%m/%Y')}"
+
+        await interaction.response.defer(ephemeral=True)
+        await asyncio.to_thread(
+            upsert_muscu_entry, date_iso,
+            nom=nom, coros_workout_id=wid, statut_coros="pending", statut_seance="planned",
+        )
+        fired, reason = await asyncio.to_thread(
+            fire_claude_routine,
+            f"SYNC_MUSCU_IMMEDIAT date={date_iso} workout_id={wid} nom={nom} (scheduleWorkout sur COROS, ne pas toucher la course)",
+        )
+        await interaction.edit_original_response(content="✅ Séance sélectionnée !", view=None)
+        await interaction.channel.send(
+            content=(
+                f"💪⌚ <@{DISCORD_USER_ID}> **Musculation prévue pour {date_fr} :** **{nom}** _(modèle COROS)_\n"
+                f"{_sync_status_line(fired, reason)}\n"
+                f"_Ta course du jour reste totalement séparée._"
+            )
+        )
+
+    @ui.button(label="✍️ Saisir un programme libre", style=discord.ButtonStyle.secondary)
+    async def programme_libre(self, interaction: discord.Interaction, button: ui.Button):
+        ex = self.existing or {}
+        await interaction.response.send_modal(
+            PlanifMuscuModal(self.jour, default_nom=ex.get("nom", ""), default_prog=ex.get("programme", ""))
+        )
+
+
+class MuscuRessentisModal(ui.Modal, title="💪 Valider ma séance de muscu"):
+    """Valide UNIQUEMENT la séance de musculation (multi-activité safe : ne touche
+    JAMAIS Km_journee ni les ressentis course dans Données Loys)."""
+    ressentis = ui.TextInput(
+        label="Ressentis / exercices réalisés",
+        style=discord.TextStyle.paragraph,
+        placeholder="Ex: Séance faite, bonnes sensations DC 4x10 + gainage 3x1'30",
+        min_length=2, max_length=600)
+
+    def __init__(self, jour: date, nom: str = "Musculation"):
+        super().__init__()
+        self.jour = jour
+        self.nom = nom or "Musculation"
+
+    async def on_submit(self, interaction: discord.Interaction):
+        r = str(self.ressentis).strip()
+        date_iso = self.jour.isoformat()
+        date_fr = f"{JOURS_FR[self.jour.strftime('%A')]} {self.jour.strftime('%d/%m/%Y')}"
+
+        await interaction.response.defer()
+        await asyncio.to_thread(
+            upsert_muscu_entry, date_iso,
+            nom=self.nom, statut_seance="done", ressentis_append=r,
+        )
+        rows = await asyncio.to_thread(get_rows)
+        row_idx = find_row(rows, date_iso)
+        if row_idx is not None:
+            titre = f"💪 Musculation ({self.nom})" if self.nom and self.nom.lower() != "musculation" else "💪 Musculation"
+            await asyncio.to_thread(_append_donnees_ressentis, row_idx, f"{titre} : {r}", rows)
+        await interaction.followup.send(
+            content=(
+                f"💪✅ <@{DISCORD_USER_ID}> **Musculation validée ({date_fr}) !**\n"
+                f"**Ressentis :** {r}\n"
+                f"_Notée séparément dans `Musculation` + visible pour Nico (tes km course ne sont pas touchés)._"
+            )
+        )
+
+
+class ChoixNonRealiseView(ui.View):
+    """Jour multi-activité : évite de marquer par erreur la course non réalisée
+    quand on voulait seulement sauter la muscu (ou l'inverse)."""
+    def __init__(self, jour: date):
+        super().__init__(timeout=120)
+        self.jour = jour
+
+    async def _marquer_course_non_realisee(self):
+        date_iso = self.jour.isoformat()
+        rows = await asyncio.to_thread(get_rows)
+        row_idx = find_row(rows, date_iso)
+        if row_idx is None:
+            return False
+        row = rows[row_idx]
+        seance_txt = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else ""
+        typ_txt = type_de_ligne(rows, row_idx)
+        if "non réalisée" not in seance_txt.lower():
+            base = seance_txt or "Course"
+            nouveau = f"{base} - ❌ Non réalisée"
+            await asyncio.to_thread(write_cell, row_idx, COL_SEANCE, nouveau)
+            invalidate_seance_cache()
+            if self.jour == aujourdhui():
+                set_annonce(nouveau, _annonce.get("note", ""), type_seance=typ_txt)
+        return True
+
+    async def _marquer_muscu_non_realisee(self):
+        await asyncio.to_thread(
+            upsert_muscu_entry, self.jour.isoformat(),
+            statut_coros="skipped", statut_seance="skipped",
+        )
+
+    @ui.button(label="🏃❌ Course uniquement", style=discord.ButtonStyle.danger)
+    async def skip_course(self, interaction: discord.Interaction, button: ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        await self._marquer_course_non_realisee()
+        await interaction.edit_original_response(
+            content=f"🏃❌ Course du {self.jour.strftime('%d/%m')} marquée non réalisée (musculation conservée).",
+            view=None)
+
+    @ui.button(label="💪❌ Muscu uniquement", style=discord.ButtonStyle.danger)
+    async def skip_muscu(self, interaction: discord.Interaction, button: ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        await self._marquer_muscu_non_realisee()
+        await interaction.edit_original_response(
+            content=f"💪❌ Musculation du {self.jour.strftime('%d/%m')} marquée non réalisée (course conservée).",
+            view=None)
+
+    @ui.button(label="❌ Les deux", style=discord.ButtonStyle.secondary)
+    async def skip_both(self, interaction: discord.Interaction, button: ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        await self._marquer_course_non_realisee()
+        await self._marquer_muscu_non_realisee()
+        await interaction.edit_original_response(
+            content=f"❌ Course et musculation du {self.jour.strftime('%d/%m')} marquées non réalisées.",
+            view=None)
+
+
+async def _ouvrir_planif_muscu(interaction: discord.Interaction):
+    """Ouvre soit le sélecteur de modèles COROS (si Biblio COROS non vide),
+    soit directement la modale PlanifMuscuModal."""
+    jour = date_du_message_coros(interaction)
+    lib_items, muscu_map = await asyncio.gather(
+        asyncio.to_thread(get_coros_strength_library),
+        asyncio.to_thread(get_muscu_by_date),
+    )
+    existing = muscu_map.get(jour.isoformat())
+    if lib_items:
+        date_fr = f"{JOURS_FR[jour.strftime('%A')]} {jour.strftime('%d/%m/%Y')}"
+        await interaction.response.send_message(
+            content=(
+                f"💪 **Planifier ta muscu ({date_fr})**\n"
+                f"Choisis un modèle de ta bibliothèque COROS (envoi direct sur la montre) "
+                f"ou saisis un programme libre :"
+            ),
+            view=ChoixBiblioMuscuView(jour, lib_items, existing),
+            ephemeral=True,
+        )
+    else:
+        ex = existing or {}
+        await interaction.response.send_modal(
+            PlanifMuscuModal(jour, default_nom=ex.get("nom", ""), default_prog=ex.get("programme", ""))
+        )
+
+
+async def _ouvrir_valider_muscu(interaction: discord.Interaction):
+    jour = date_du_message_coros(interaction)
+    muscu_map = await asyncio.to_thread(get_muscu_by_date)
+    existing = muscu_map.get(jour.isoformat()) or {}
+    await interaction.response.send_modal(
+        MuscuRessentisModal(jour, nom=existing.get("nom", "Musculation"))
+    )
+
+
+class SeanceMultiView(ui.View):
+    """Vue persistante des jours MULTI-ACTIVITÉ (Course + Musculation) : chaque
+    activité a ses propres actions, impossible de mélanger km course et muscu."""
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="✅ Course faite", style=discord.ButtonStyle.success,
+               custom_id="btn_multi_course_faite")
+    async def course_faite(self, interaction: discord.Interaction, button: ui.Button):
+        jour = date_du_message_coros(interaction)
+        rows = await asyncio.to_thread(get_rows)
+        row_idx = find_row(rows, jour.isoformat())
+        if row_idx is None:
+            await interaction.response.send_message(
+                f"❌ Aucune séance trouvée pour le {jour.strftime('%d/%m')}.", ephemeral=True)
+            return
+        await interaction.response.send_modal(
+            RessentisModal(row_idx, km_jour_col(rows), jour, multi=True))
+
+    @ui.button(label="💪 Prévoir ma muscu", style=discord.ButtonStyle.primary,
+               custom_id="btn_prevoir_muscu")
+    async def prevoir_muscu(self, interaction: discord.Interaction, button: ui.Button):
+        await _ouvrir_planif_muscu(interaction)
+
+    @ui.button(label="💪✅ Muscu faite", style=discord.ButtonStyle.success,
+               custom_id="btn_muscu_faite")
+    async def muscu_faite(self, interaction: discord.Interaction, button: ui.Button):
+        await _ouvrir_valider_muscu(interaction)
+
+    @ui.button(label="❌ Non réalisée", style=discord.ButtonStyle.danger,
+               custom_id="btn_multi_non_realise")
+    async def non_realise(self, interaction: discord.Interaction, button: ui.Button):
+        jour = date_du_message_coros(interaction)
+        await interaction.response.send_message(
+            content=f"Quelle activité du **{jour.strftime('%d/%m')}** n'as-tu pas réalisée ?",
+            view=ChoixNonRealiseView(jour),
+            ephemeral=True,
+        )
+
+
+class MuscuOnlyView(ui.View):
+    """Vue persistante des jours Musculation sans course (ex: Repos + Musculation,
+    rappel muscu seule quand la course est déjà faite, ou commande !muscu)."""
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="💪 Prévoir ma muscu", style=discord.ButtonStyle.primary,
+               custom_id="btn_muscu_only_prevoir")
+    async def prevoir_muscu(self, interaction: discord.Interaction, button: ui.Button):
+        await _ouvrir_planif_muscu(interaction)
+
+    @ui.button(label="💪✅ Muscu faite", style=discord.ButtonStyle.success,
+               custom_id="btn_muscu_only_faite")
+    async def muscu_faite(self, interaction: discord.Interaction, button: ui.Button):
+        await _ouvrir_valider_muscu(interaction)
+
+    @ui.button(label="❌ Non réalisée", style=discord.ButtonStyle.danger,
+               custom_id="btn_muscu_non_realise")
+    async def non_realise(self, interaction: discord.Interaction, button: ui.Button):
+        jour = date_du_message_coros(interaction)
+        date_iso = jour.isoformat()
+        await interaction.response.defer()
+        await asyncio.to_thread(
+            upsert_muscu_entry, date_iso,
+            statut_coros="skipped", statut_seance="skipped",
+        )
+        rows = await asyncio.to_thread(get_rows)
+        row_idx = find_row(rows, date_iso)
+        if row_idx is not None:
+            row = rows[row_idx]
+            seance_txt = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else ""
+            typ_txt = type_de_ligne(rows, row_idx)
+            # Ne marque COL_SEANCE non réalisée QUE s'il n'y a pas de course ce jour-là
+            if not a_course(seance_txt, typ_txt) and "non réalisée" not in seance_txt.lower():
+                base = seance_txt or "Musculation"
+                nouveau = f"{base} - ❌ Non réalisée"
+                await asyncio.to_thread(write_cell, row_idx, COL_SEANCE, nouveau)
+                invalidate_seance_cache()
+                if jour == aujourdhui():
+                    set_annonce(nouveau, _annonce.get("note", ""), type_seance=typ_txt)
+        await interaction.edit_original_response(
+            content=f"💪❌ <@{DISCORD_USER_ID}> Musculation du **{jour.strftime('%d/%m/%Y')}** marquée non réalisée.",
+            view=None)
+
+
 async def programmer_seance_repos(interaction: discord.Interaction, jour: date,
-                                  texte: str, typ: str, emoji: str):
+                                  texte: str, typ: str, emoji: str,
+                                  muscu_programme: str | None = None):
     """Jour de repos : écrit dans la ligne de `jour` (le jour du message) la
     séance que Loys s'est programmée (col C + type en col E), puis affiche les
     boutons de validation."""
+    await interaction.response.defer()
     rows    = await asyncio.to_thread(get_rows)
     row_idx = find_row(rows, jour.isoformat())
     if row_idx is None:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"❌ Aucune ligne pour le {jour.strftime('%d/%m')} dans le planning, impossible d'écrire.",
             ephemeral=True)
         return
@@ -781,12 +1458,26 @@ async def programmer_seance_repos(interaction: discord.Interaction, jour: date,
     invalidate_seance_cache()
     if jour == aujourdhui():
         set_annonce(texte, _annonce.get("note", ""), type_seance=typ)
-    await interaction.response.edit_message(
+    extra_sync = ""
+    view_out: ui.View = SeanceView()
+    if muscu_programme is not None:
+        await asyncio.to_thread(
+            upsert_muscu_entry, jour.isoformat(),
+            nom="Musculation", programme=muscu_programme,
+            statut_coros="pending", statut_seance="planned",
+        )
+        fired, reason = await asyncio.to_thread(
+            fire_claude_routine,
+            f"SYNC_MUSCU_IMMEDIAT date={jour.isoformat()} nom=Musculation",
+        )
+        extra_sync = f"\n\n{_sync_status_line(fired, reason)}"
+        view_out = MuscuOnlyView()
+    await interaction.edit_original_response(
         content=(f"{emoji} <@{DISCORD_USER_ID}> C'est noté dans le planning !\n\n"
                  f"**📅 Séance : {JOURS_FR[jour.strftime('%A')]} {jour.strftime('%d/%m/%Y')}**\n"
-                 f"> **{texte}**\n\n"
+                 f"> **{texte}**{extra_sync}\n\n"
                  f"Clique sur un bouton une fois la séance terminée 👇"),
-        view=SeanceView())
+        view=view_out)
 
 
 class MuscuModal(ui.Modal, title="💪 Ta séance de muscu"):
@@ -801,8 +1492,10 @@ class MuscuModal(ui.Modal, title="💪 Ta séance de muscu"):
         self.jour = jour
 
     async def on_submit(self, interaction: discord.Interaction):
+        prog = str(self.contenu).strip()
         await programmer_seance_repos(
-            interaction, self.jour, f"renfo muscu : {str(self.contenu).strip()}", "Renfo", "💪")
+            interaction, self.jour, f"renfo muscu : {prog}", "Renfo", "💪",
+            muscu_programme=prog)
 
 
 class CourseModal(ui.Modal, title="🏃 Ta séance de course à pied"):
@@ -871,7 +1564,7 @@ class SeanceView(ui.View):
         super().__init__(timeout=None)
 
     async def _ligne_du_message(self, interaction: discord.Interaction):
-        jour = jour_du_message(interaction)
+        jour = date_du_message_coros(interaction)
         rows = await asyncio.to_thread(get_rows)
         return rows, find_row(rows, jour.isoformat()), jour
 
@@ -914,6 +1607,19 @@ class SeanceView(ui.View):
                      f"Séance marquée comme non réalisée. À demain !"),
             view=None)
 
+
+def view_pour_journee(seance: str, type_seance: str = "", muscu_entry: dict | None = None) -> ui.View:
+    """Choisit la vue adaptée : repos, multi-activité (course+muscu), muscu seule, ou course seule."""
+    if est_repos(seance, type_seance) and not muscu_entry:
+        return ReposView()
+    has_c = a_course(seance, type_seance)
+    has_m = a_muscu(seance, type_seance) or (muscu_entry is not None)
+    if has_c and has_m:
+        return SeanceMultiView()
+    if has_m and not has_c:
+        return MuscuOnlyView()
+    return SeanceView()
+
 # ── BOT ───────────────────────────────────────────────────────────────────────
 intents = discord.Intents.default()
 intents.message_content = True
@@ -954,27 +1660,35 @@ async def get_today_seance() -> dict:
 async def build_seance_response():
     """Construit (content, view) du message de séance du jour. view=None si pas de boutons."""
     info    = await get_today_seance()
+    today_str = info["date"]
     date_fr = aujourdhui().strftime("%d/%m/%Y")
     if info["row_idx"] is None:
-        return (f"<@{DISCORD_USER_ID}> Aucune séance trouvée pour aujourd'hui ({info['date']}) 🤔", None)
-    # Relecture fraîche de la ligne (séance, type, note du coach) : Nico peut
-    # ajouter une note ou cocher « Musculation » / « Mobilité » en col E à tout moment.
-    rows    = await asyncio.to_thread(get_rows)
+        return (f"<@{DISCORD_USER_ID}> Aucune séance trouvée pour aujourd'hui ({today_str}) 🤔", None)
+    # Relecture fraîche de la ligne (séance, type, note du coach) + muscu éventuelle :
+    # Nico peut ajouter une note ou cocher « Musculation » / « Mobilité » en col E à tout moment.
+    rows, muscu_map = await asyncio.gather(
+        asyncio.to_thread(get_rows),
+        asyncio.to_thread(get_muscu_by_date),
+    )
     row_idx = info["row_idx"]
     row     = rows[row_idx] if row_idx < len(rows) else []
     seance  = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else info["seance"]
     typ     = type_de_ligne(rows, row_idx) if row else info.get("type", "")
     note    = await asyncio.to_thread(note_coach, rows, row_idx)
-    if est_repos(seance, typ):
+    muscu_entry = muscu_map.get(today_str)
+    if est_repos(seance, typ) and not muscu_entry:
         return ((f"😴 <@{DISCORD_USER_ID}> Aujourd'hui c'est repos !\n\n"
                  f"**📅 Repos : {info['jour']} {date_fr}**"
                  f"{bloc_note(note)}\n\n"
                  f"Tu veux quand même faire une séance ? 👇"), ReposView())
+    view = view_pour_journee(seance, typ, muscu_entry)
+    cta = ("Prévois ta muscu ou valide tes séances ci-dessous 👇"
+           if isinstance(view, (SeanceMultiView, MuscuOnlyView))
+           else "Clique sur un bouton une fois ta séance terminée 👇")
     content = (f"🏃 Hey <@{DISCORD_USER_ID}> ! N'oublie pas de t'entraîner ! 💪\n\n"
-               f"**📅 Séance : {info['jour']} {date_fr}**\n{bloc_seance(seance, typ)}"
-               f"{bloc_note(note)}\n\n"
-               f"Clique sur un bouton une fois ta séance terminée 👇")
-    return (content, SeanceView())
+               f"**📅 Séance : {info['jour']} {date_fr}**\n{bloc_seance(seance, typ, muscu_entry)}"
+               f"{bloc_note(note)}\n\n{cta}")
+    return (content, view)
 
 
 async def send_seance_msg(channel):
@@ -986,7 +1700,8 @@ async def send_seance_msg(channel):
         await channel.send(content=content)
 
 
-def lignes_semaine(rows, today: date, load_by_date: dict[str, float] | None = None):
+def lignes_semaine(rows, today: date, load_by_date: dict[str, float] | None = None,
+                   muscu_by_date: dict[str, dict] | None = None):
     """Une ligne par jour (lundi → dimanche) de la semaine qui contient `today`.
     Partagé par !seance semaine et par le bloc du lundi matin.
     Renvoie (lundi, dimanche, lignes)."""
@@ -995,7 +1710,8 @@ def lignes_semaine(rows, today: date, load_by_date: dict[str, float] | None = No
     week_start = today - datetime.timedelta(days=today.weekday())   # lundi
     week_end   = week_start + datetime.timedelta(days=6)
     nc    = notes_nico_col(rows)
-    load_by_date = load_by_date or {}
+    load_by_date  = load_by_date or {}
+    muscu_by_date = muscu_by_date or {}
     by_date = {row[0].strip(): row for row in rows[1:] if row and row[0].strip()}
     lines = []
     for i in range(7):
@@ -1007,16 +1723,28 @@ def lignes_semaine(rows, today: date, load_by_date: dict[str, float] | None = No
         typ     = row[tc].strip()         if row and len(row) > tc         else ""
         km      = row[kmc].strip()        if row and len(row) > kmc        else ""
         charge  = load_by_date.get(d_iso, 0.0)
+        m_entry = muscu_by_date.get(d_iso)
         texte   = seance_texte(seance, typ)
-        if not texte:
+        if not texte and not m_entry:
             body = "_rien de programmé_"
-        elif est_repos(seance, typ):
+        elif est_repos(seance, typ) and not m_entry:
             body = f"{texte} 😴"
         else:
             badges = []
             if km:     badges.append(f"✅ {km} km")
             if charge: badges.append(f"⚡ {round(charge)}")
-            body = f"{texte} ({' · '.join(badges)})" if badges else texte
+            if m_entry:
+                m_nom = m_entry.get("nom") or "Muscu"
+                m_st  = (m_entry.get("statut_seance") or "").lower()
+                if m_st == "done":
+                    badges.append(f"💪✅ {m_nom}")
+                elif m_st == "skipped":
+                    badges.append(f"💪❌ {m_nom}")
+                else:
+                    coros_tag = "⌚" if (m_entry.get("statut_coros") or "").lower() == "done" else "📋"
+                    badges.append(f"💪{coros_tag} {m_nom}")
+            base = texte or f"💪 {m_entry.get('nom') or 'Musculation'}"
+            body = f"{base} ({' · '.join(badges)})" if badges else base
         marker = "👉 " if d == today else ""
         lines.append(f"{marker}**{jour_fr} {d.strftime('%d/%m')}** : {body}")
         # Note du coach en version compacte : sur 7 jours, les notes intégrales
@@ -1032,9 +1760,12 @@ def lignes_semaine(rows, today: date, load_by_date: dict[str, float] | None = No
 
 async def build_semaine_response() -> str:
     """Récap texte de toutes les séances de la semaine en cours (lundi → dimanche)."""
-    rows = await asyncio.to_thread(get_rows)
-    load = await asyncio.to_thread(get_coros_load_by_date)
-    week_start, week_end, lines = lignes_semaine(rows, aujourdhui(), load)
+    rows, load, muscu_map = await asyncio.gather(
+        asyncio.to_thread(get_rows),
+        asyncio.to_thread(get_coros_load_by_date),
+        asyncio.to_thread(get_muscu_by_date),
+    )
+    week_start, week_end, lines = lignes_semaine(rows, aujourdhui(), load, muscu_map)
     header = (f"📅 **Tes séances de la semaine du {week_start.strftime('%d/%m')} "
               f"au {week_end.strftime('%d/%m')}**")
     msg = header + "\n\n" + "\n".join(lines)
@@ -1069,7 +1800,8 @@ async def envoyer_semaine_lundi(channel, rows):
     consigne du coach dépassent facilement 2000 caractères, et perdre le
     dimanche en silence irait à l'encontre de l'objet du message. Au-delà, le
     texte part en plusieurs messages."""
-    week_start, week_end, lines = lignes_semaine(rows, aujourdhui())
+    muscu_map = await asyncio.to_thread(get_muscu_by_date)
+    week_start, week_end, lines = lignes_semaine(rows, aujourdhui(), muscu_by_date=muscu_map)
     texte = (f"🗓️ **Ta semaine à venir : du {week_start.strftime('%d/%m')} "
              f"au {week_end.strftime('%d/%m')}**\n\n" + "\n".join(lines))
     for morceau in decouper_message(texte):
@@ -1088,16 +1820,19 @@ async def on_ready():
     if not morning_reminder_task.is_running(): morning_reminder_task.start()
     if not seance_watch_task.is_running(): seance_watch_task.start()
     bot.add_view(SeanceView())
+    bot.add_view(SeanceMultiView())
+    bot.add_view(MuscuOnlyView())
     bot.add_view(ReposView())
     bot.add_view(ChoixSeanceView())
     bot.add_view(CorosRessentisView())
+    bot.add_view(CorosMuscuRessentisView())
     if enzo:
         try:
             enzo.init(bot, prochain_run=next_routine_run)
         except Exception as e:
             print(f"⚠️ Demarrage du suivi d'Enzo : {e}")
     # Les slash commands ont été retirées (tout passe par !seance / !programme /
-    # !claude) : on synchronise un arbre vide pour les désenregistrer de Discord.
+    # !claude / !muscu / !sync) : on synchronise un arbre vide pour nettoyer le menu /.
     if not _tree_synced:
         try:
             channel = bot.get_channel(DISCORD_CHANNEL_ID)
@@ -1111,7 +1846,7 @@ async def on_ready():
             _tree_synced = True
         except Exception as e:
             print(f"⚠️ Désenregistrement slash commands impossible : {e}")
-    # Pré-chauffe le cache du jour pour que le premier /seance soit instantané
+    # Pré-chauffe le cache du jour pour que le premier !seance soit instantané
     try:
         await get_today_seance()
     except Exception as e:
@@ -1156,6 +1891,85 @@ async def cmd_seance(ctx, *, arg: str = ""):
         await send_seance_msg(ctx.channel)
 
 
+@bot.command(name="muscu", aliases=["renfo"])
+async def cmd_muscu(ctx, *, date_arg: str = ""):
+    """!muscu [date] → planifier / voir / valider sa séance de musculation pour un jour donné
+    (ex: !muscu, !muscu demain, !muscu dimanche, !muscu 06/12). Sans date, cible aujourd'hui
+    ou la prochaine journée marquée Musculation si aujourd'hui n'en a pas."""
+    if salon_de(ctx) != "loys":
+        return
+    try: await ctx.message.delete()
+    except: pass
+
+    rows, muscu_map = await asyncio.gather(
+        asyncio.to_thread(get_rows),
+        asyncio.to_thread(get_muscu_by_date),
+    )
+    today = aujourdhui()
+    target: date | None = None
+    if date_arg.strip():
+        target = parse_date_souple(date_arg)
+        if target is None:
+            await ctx.channel.send(
+                f"❌ Date `{date_arg.strip()}` non reconnue. Essaie `!muscu`, `!muscu dimanche`, `!muscu 06/12` ou `!muscu 2026-12-06`."
+            )
+            return
+    else:
+        # Si aujourd'hui a Musculation (ou déjà une entrée muscu) → aujourd'hui ; sinon prochaine journée Musculation dans les 14 jours
+        by_date = {r[0].strip(): r for r in rows[1:] if r and r[0].strip()}
+        tc = type_seance_col(rows)
+        for delta in range(0, 15):
+            cand = today + datetime.timedelta(days=delta)
+            c_iso = cand.isoformat()
+            r = by_date.get(c_iso)
+            seance_c = r[COL_SEANCE].strip() if r and len(r) > COL_SEANCE else ""
+            typ_c    = r[tc].strip()         if r and len(r) > tc         else ""
+            if a_muscu(seance_c, typ_c) or c_iso in muscu_map:
+                target = cand
+                break
+        if target is None:
+            target = today
+
+    d_iso = target.isoformat()
+    date_fr = f"{JOURS_FR[target.strftime('%A')]} {target.strftime('%d/%m/%Y')}"
+    row_idx = find_row(rows, d_iso)
+    seance_txt = rows[row_idx][COL_SEANCE].strip() if row_idx is not None and len(rows[row_idx]) > COL_SEANCE else ""
+    typ_txt    = type_de_ligne(rows, row_idx) if row_idx is not None else ""
+    m_entry    = muscu_map.get(d_iso)
+
+    course_info = ""
+    if a_course(seance_txt, typ_txt):
+        course_info = f"\n_🏃 Course prévue le même jour (séparée) : {seance_txt}_"
+    bloc_m = "\n".join(_format_bloc_muscu(m_entry, show_hint=True))
+    await ctx.channel.send(
+        content=(
+            f"💪 <@{DISCORD_USER_ID}> **Musculation — {date_fr}**\n"
+            f"{bloc_m}{course_info}\n\n"
+            f"Prévois ou valide ta séance muscu 👇"
+        ),
+        view=MuscuOnlyView(),
+    )
+
+
+@bot.command(name="sync")
+async def cmd_sync(ctx):
+    """!sync → déclenche immédiatement la synchro COROS (routine cloud) sans attendre le cron."""
+    if salon_de(ctx) != "loys":
+        return
+    try: await ctx.message.delete()
+    except: pass
+    fired, reason = await asyncio.to_thread(
+        fire_claude_routine, "SYNC_IMMEDIAT demandé manuellement via !sync sur Discord"
+    )
+    if fired:
+        await ctx.channel.send(
+            f"⌚ <@{DISCORD_USER_ID}> **Synchro COROS lancée immédiatement !** "
+            f"Les nouvelles sorties / séances vont arriver dans ~20–30 s."
+        )
+    else:
+        await ctx.channel.send(f"⌚ <@{DISCORD_USER_ID}> {_sync_status_line(fired, reason)}")
+
+
 async def apply_programme(date_raw: str, seance: str) -> str:
     """Écrit une séance dans le planning, renvoie le message de confirmation/erreur."""
     date_iso = parse_date(date_raw)
@@ -1195,25 +2009,24 @@ async def cmd_programme(ctx, *, args: str = ""):
 
 COMMANDS_SHEET = "Commandes"
 
-# Heures de passage (Paris) de la routine cloud qui traite l'onglet Commandes.
-# À garder synchro avec le cron de la routine claude.ai : 45 7,12,17,18,21 * * *
-# (Ces passages ne servent plus qu'à l'onglet Commandes : le rappel de séance est
-#  désormais envoyé par morning_reminder_task à 8h00, cf. plus bas.)
-ROUTINE_RUN_TIMES = (
-    datetime.time(7, 45), datetime.time(12, 45), datetime.time(17, 45),
-    datetime.time(18, 45), datetime.time(21, 45),
+# Heures de passage (UTC) de la routine cloud claude.ai : cron `45 7,12,17,19 * * *` (UTC).
+# Converties dynamiquement en heure de Paris : 08h45, 13h45, 18h45, 20h45 en hiver (UTC+1) ;
+# 09h45, 14h45, 19h45, 21h45 en été (UTC+2).
+ROUTINE_RUN_TIMES_UTC = (
+    datetime.time(7, 45), datetime.time(12, 45),
+    datetime.time(17, 45), datetime.time(19, 45),
 )
 
 def next_routine_run() -> datetime.datetime:
     """Prochain passage de la routine cloud (datetime aware, Paris)."""
-    now = datetime.datetime.now(PARIS)
-    for t in ROUTINE_RUN_TIMES:
-        run = now.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
-        if run > now:
-            return run
-    t = ROUTINE_RUN_TIMES[0]
-    return (now + datetime.timedelta(days=1)).replace(
-        hour=t.hour, minute=t.minute, second=0, microsecond=0)
+    now_utc = datetime.datetime.now(UTC)
+    for t in ROUTINE_RUN_TIMES_UTC:
+        run_utc = now_utc.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
+        if run_utc > now_utc:
+            return run_utc.astimezone(PARIS)
+    t = ROUTINE_RUN_TIMES_UTC[0]
+    return (now_utc + datetime.timedelta(days=1)).replace(
+        hour=t.hour, minute=t.minute, second=0, microsecond=0).astimezone(PARIS)
 
 
 @bot.command(name="claude")
@@ -1259,7 +2072,8 @@ async def on_command_error(ctx, error):
 # ── TÂCHE 1 : RAPPEL 21h05 (tous les jours) ──────────────────────────────────
 @tasks.loop(time=datetime.time(hour=21, minute=5, tzinfo=PARIS))
 async def evening_check_task():
-    """Rappel si séance non renseignée ; message neutre si aucune séance programmée."""
+    """Rappel si séance non renseignée (multi-activité aware : course et muscu
+    sont vérifiées séparément pour ne jamais masquer l'une par l'autre)."""
     channel = bot.get_channel(DISCORD_CHANNEL_ID)
     if not channel: return
 
@@ -1267,7 +2081,10 @@ async def evening_check_task():
     date_fr   = aujourdhui().strftime("%d/%m/%Y")
     today_day = JOURS_FR[aujourdhui().strftime("%A")]
 
-    rows    = await asyncio.to_thread(get_rows)
+    rows, muscu_map = await asyncio.gather(
+        asyncio.to_thread(get_rows),
+        asyncio.to_thread(get_muscu_by_date),
+    )
     await asyncio.to_thread(backfill_dates, rows)   # complète les dates col A manquantes
     await asyncio.to_thread(backfill_types, rows)   # remplit la col E (type) si vide
     row_idx = find_row(rows, today_str)
@@ -1280,10 +2097,10 @@ async def evening_check_task():
     row        = rows[row_idx]
     seance_txt = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else ""
     typ_txt    = type_de_ligne(rows, row_idx)
+    muscu_entry = muscu_map.get(today_str)
 
-    # Case vide ou repos complet → dernier rappel neutre, pas de tag. La journée reste
-    # ouverte : on laisse les boutons pour ajouter une séance.
-    if est_repos(seance_txt, typ_txt):
+    # Case vide ou repos complet → dernier rappel neutre, pas de tag.
+    if est_repos(seance_txt, typ_txt) and not muscu_entry:
         await channel.send(
             content=(f"😴 Dernier rappel : pas de séance programmée aujourd'hui, "
                      f"bonne récupération ! 🛋️\n"
@@ -1291,21 +2108,73 @@ async def evening_check_task():
             view=ReposView())
         return
 
-    # Déjà répondu → rien faire
     kmc       = km_jour_col(rows)
     km_val    = row[kmc].strip()           if len(row) > kmc           else ""
     ressentis = row[COL_RESSENTIS].strip() if len(row) > COL_RESSENTIS else ""
+    has_c = a_course(seance_txt, typ_txt)
+    has_m = a_muscu(seance_txt, typ_txt) or (muscu_entry is not None)
+
+    if has_c and has_m:
+        course_ok = bool(km_val) or ("non réalisée" in seance_txt.lower()) or _ressentis_course_present(ressentis)
+        muscu_ok  = (
+            (muscu_entry is not None and (muscu_entry.get("statut_seance") or "").lower() in ("done", "skipped"))
+            or ("💪" in ressentis)
+        )
+        if course_ok and muscu_ok:
+            return
+        if course_ok and not muscu_ok:
+            bloc_m = "\n".join(_format_bloc_muscu(muscu_entry, show_hint=True))
+            await channel.send(
+                content=(f"⏰ <@{DISCORD_USER_ID}> Dernier rappel : ta course est notée ✅, "
+                         f"il reste ta musculation à valider ! 💪\n\n"
+                         f"**📅 Rappel muscu : {today_day} {date_fr}**\n{bloc_m}\n\n"
+                         f"Valide ou prévois ta muscu avant de dormir 👇"),
+                view=MuscuOnlyView())
+            return
+        if not course_ok and muscu_ok:
+            await channel.send(
+                content=(f"⏰ <@{DISCORD_USER_ID}> Dernier rappel : ta muscu est notée 💪✅, "
+                         f"il reste ta course à renseigner ! 👀\n\n"
+                         f"**📅 Rappel course : {today_day} {date_fr}**\n> **{seance_txt}**"
+                         f"{bloc_note(note_coach(rows, row_idx))}\n\n"
+                         f"Valide ta course avant de dormir 👇"),
+                view=SeanceView())
+            return
+        # Les deux manquent
+        await channel.send(
+            content=(f"⏰ <@{DISCORD_USER_ID}> Dernier rappel : tu n'as pas encore renseigné tes séances du jour ! 👀\n\n"
+                     f"**📅 Rappel : {today_day} {date_fr}**\n{bloc_seance(seance_txt, typ_txt, muscu_entry)}"
+                     f"{bloc_note(note_coach(rows, row_idx))}\n\n"
+                     f"Valide tes séances avant de dormir 👇"),
+            view=SeanceMultiView())
+        return
+
+    if has_m and not has_c:
+        muscu_ok = (
+            (muscu_entry is not None and (muscu_entry.get("statut_seance") or "").lower() in ("done", "skipped"))
+            or bool(ressentis)
+            or ("non réalisée" in seance_txt.lower())
+        )
+        if muscu_ok:
+            return
+        await channel.send(
+            content=(f"⏰ <@{DISCORD_USER_ID}> Dernier rappel : tu n'as pas encore renseigné ta séance muscu ! 👀\n\n"
+                     f"**📅 Rappel : {today_day} {date_fr}**\n{bloc_seance(seance_txt, typ_txt, muscu_entry)}"
+                     f"{bloc_note(note_coach(rows, row_idx))}\n\n"
+                     f"Valide ta séance avant de dormir 👇"),
+            view=MuscuOnlyView())
+        return
+
+    # Mono-activité course / mobilité : déjà répondu → rien faire
     if km_val or ressentis or "Non réalisée" in seance_txt:
         return
 
-    # Séance prévue mais pas encore renseignée → retag avec boutons
-    view = SeanceView()
     await channel.send(
         content=(f"⏰ <@{DISCORD_USER_ID}> Dernier rappel : tu n'as pas encore renseigné ta séance ! 👀\n\n"
                  f"**📅 Rappel : {today_day} {date_fr}**\n{bloc_seance(seance_txt, typ_txt)}"
                  f"{bloc_note(note_coach(rows, row_idx))}\n\n"
                  f"Valide ta séance avant de dormir 👇"),
-        view=view)
+        view=SeanceView())
 
 
 @evening_check_task.before_loop
@@ -1394,7 +2263,10 @@ async def morning_reminder_task():
     channel = bot.get_channel(DISCORD_CHANNEL_ID)
     if not channel: return
     try:
-        rows = await asyncio.to_thread(get_rows)
+        rows, muscu_map = await asyncio.gather(
+            asyncio.to_thread(get_rows),
+            asyncio.to_thread(get_muscu_by_date),
+        )
         await asyncio.to_thread(backfill_dates, rows)   # complète les dates col A/B manquantes
         await asyncio.to_thread(backfill_types, rows)   # remplit la col E (type) si vide
     except Exception as e:
@@ -1420,9 +2292,10 @@ async def morning_reminder_task():
     typ     = type_de_ligne(rows, row_idx)
     jour    = row[COL_JOUR].strip()   if len(row) > COL_JOUR   else JOURS_FR[aujourdhui().strftime("%A")]
     date_fr = aujourdhui().strftime("%d/%m/%Y")
+    muscu_entry = muscu_map.get(today_str)
 
     note = note_coach(rows, row_idx)   # consigne du coach livrée AVEC la séance
-    if est_repos(seance, typ):
+    if est_repos(seance, typ) and not muscu_entry:
         # Jour de repos complet : on propose une séance plutôt que d'envoyer un rappel vide.
         content = (f"😴 <@{DISCORD_USER_ID}> Aujourd'hui c'est repos !\n\n"
                    f"**📅 Repos : {jour} {date_fr}**"
@@ -1430,12 +2303,14 @@ async def morning_reminder_task():
                    f"Tu veux quand même faire une séance ? 👇")
         view = ReposView()
     else:
+        view = view_pour_journee(seance, typ, muscu_entry)
+        cta = ("Prévois ta muscu ou valide tes séances ci-dessous 👇"
+               if isinstance(view, (SeanceMultiView, MuscuOnlyView))
+               else "Clique sur un bouton une fois ta séance terminée 👇")
         content = (f"🏃 Hey <@{DISCORD_USER_ID}> ! N'oublie pas de t'entraîner ! 💪\n\n"
                    f"**📅 Séance : {jour} {date_fr}**\n"
-                   f"{bloc_seance(seance, typ)}"
-                   f"{bloc_note(note)}\n\n"
-                   f"Clique sur un bouton une fois ta séance terminée 👇")
-        view = SeanceView()
+                   f"{bloc_seance(seance, typ, muscu_entry)}"
+                   f"{bloc_note(note)}\n\n{cta}")
     try:
         await channel.send(content=content, view=view)
         set_annonce(seance, note, type_seance=typ)   # point de départ de la surveillance du jour
@@ -1502,10 +2377,12 @@ async def seance_watch_task():
         blocs.append("**Nouvelle consigne du coach**" +
                      (bloc_note(note) or f"\n> _consigne retirée_"))
     heure = now.strftime("%Hh%M")
+    muscu_map = await asyncio.to_thread(get_muscu_by_date)
+    muscu_entry = muscu_map.get(today_str)
     await channel.send(
         content=(f"✏️ <@{DISCORD_USER_ID}> Nico a modifié ta journée depuis le "
                  f"rappel de 8h00 (vu à {heure}) !\n\n" + f"\n\n".join(blocs)),
-        view=ReposView() if est_repos(seance, typ) else SeanceView())
+        view=view_pour_journee(seance, typ, muscu_entry))
 
 
 @seance_watch_task.before_loop

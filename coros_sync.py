@@ -2,23 +2,28 @@
 
 Utilisé par la routine Claude Code cloud (connectée au MCP officiel COROS
 `https://mcp.coros.com/mcp`) afin de :
-  1. détecter les jours récents sans km enregistrés à synchroniser depuis COROS ;
+  1. détecter les jours récents sans km enregistrés à synchroniser depuis COROS (course)
+     ET les séances de musculation terminées (indépendantes des km, compatible multi-activité) ;
   2. détecter les séances de course à venir de Nico pas encore poussées sur COROS ;
-  3. écrire proprement une activité COROS dans « Données Loys » (km + splits/FC)
-     avec anti-doublon + charge d'entraînement dans « Suivi COROS » et bouton
-     Discord « 📝 Ajouter mes ressentis » ;
-  4. enregistrer les séances poussées vers le calendrier COROS ;
-  5. enregistrer l'historique des charges d'entraînement (pour le graphique hebdo) ;
-  6. suivre l'évolution du niveau de course COROS (Running Fitness, VO2max,
-     allure seuil, prédiction 10 km) dans « Fitness COROS » et notifier Discord
-     à chaque évolution.
+  3. détecter les séances de musculation prévues par Loys sur Discord (onglet « Musculation »)
+     à planifier dans COROS sans toucher la séance de course du même jour ;
+  4. synchroniser la bibliothèque musculation COROS (onglet « Biblio COROS ») pour
+     sélection en 1 clic sur Discord ;
+  5. écrire proprement une activité course dans « Données Loys » (km + splits/FC) ou une
+     activité muscu dans « Musculation » + append dans « Données Loys » col F (sans jamais
+     toucher Km_journee) avec anti-doublon + charge dans « Suivi COROS » ;
+  6. enregistrer l'historique des charges d'entraînement et suivre l'évolution EvoLab
+     dans « Fitness COROS ».
 
 Usage :
   python3 coros_sync.py --status
-  python3 coros_sync.py --apply-import   < plan.json
-  python3 coros_sync.py --mark-pushed    < plan.json
-  python3 coros_sync.py --record-load    < plan.json
-  python3 coros_sync.py --update-fitness < plan.json
+  python3 coros_sync.py --apply-import          < plan.json
+  python3 coros_sync.py --apply-strength-import < plan.json
+  python3 coros_sync.py --mark-pushed           < plan.json
+  python3 coros_sync.py --mark-strength-pushed  < plan.json
+  python3 coros_sync.py --sync-library          < plan.json
+  python3 coros_sync.py --record-load           < plan.json
+  python3 coros_sync.py --update-fitness        < plan.json
 """
 
 import argparse
@@ -35,12 +40,19 @@ import sport_bot as sb
 PARIS = ZoneInfo("Europe/Paris")
 COROS_SHEET = "Suivi COROS"
 FITNESS_SHEET = "Fitness COROS"
+MUSCU_SHEET = "Musculation"
+LIB_SHEET = "Biblio COROS"
 
 COROS_HEADERS = ["Date", "Direction", "Coros_ID", "Libelle", "Statut", "Timestamp", "Charge"]
 FITNESS_HEADERS = [
     "Date", "Niveau_course", "VO2max", "Allure_seuil", "FC_seuil",
     "Pred_10km", "Condition_base", "Impact_charge", "Statut_recup", "Timestamp",
 ]
+MUSCU_HEADERS = [
+    "Date", "Nom", "Programme", "Coros_Workout_ID", "Statut_COROS",
+    "Statut_Seance", "Ressentis", "Charge_COROS", "Timestamp",
+]
+LIB_HEADERS = ["Workout_ID", "Nom", "Sport", "Timestamp"]
 
 # Types purement non-course : on ne les pousse pas comme séances de course sur la montre
 _NON_RUNNING_ONLY = {"repos", "musculation", "renfo", "mobilité", "mobilite"}
@@ -129,6 +141,16 @@ def ensure_fitness_sheet(svc=None):
     _ensure_tab(svc, FITNESS_SHEET, FITNESS_HEADERS)
 
 
+def ensure_muscu_sheet(svc=None):
+    svc = svc or sb.get_sheets_service()
+    _ensure_tab(svc, MUSCU_SHEET, MUSCU_HEADERS)
+
+
+def ensure_library_sheet(svc=None):
+    svc = svc or sb.get_sheets_service()
+    _ensure_tab(svc, LIB_SHEET, LIB_HEADERS)
+
+
 def get_coros_log(svc=None) -> list[list[str]]:
     svc = svc or sb.get_sheets_service()
     ensure_coros_sheet(svc)
@@ -147,6 +169,42 @@ def get_fitness_log(svc=None) -> list[list[str]]:
         range=f"'{FITNESS_SHEET}'!A:J",
     ).execute()
     return res.get("values", [])
+
+
+def get_muscu_rows(svc=None) -> list[list[str]]:
+    svc = svc or sb.get_sheets_service()
+    ensure_muscu_sheet(svc)
+    res = svc.spreadsheets().values().get(
+        spreadsheetId=sb.SPREADSHEET_ID,
+        range=f"'{MUSCU_SHEET}'!A:I",
+    ).execute()
+    return res.get("values", [])
+
+
+def get_library_rows(svc=None) -> list[list[str]]:
+    svc = svc or sb.get_sheets_service()
+    ensure_library_sheet(svc)
+    res = svc.spreadsheets().values().get(
+        spreadsheetId=sb.SPREADSHEET_ID,
+        range=f"'{LIB_SHEET}'!A:D",
+    ).execute()
+    return res.get("values", [])
+
+
+def _muscu_row_to_dict(r: list[str], row_num: int) -> dict:
+    g = lambda i: r[i].strip() if len(r) > i else ""
+    return {
+        "row_num": row_num,
+        "date": g(0),
+        "nom": g(1),
+        "programme": g(2),
+        "coros_workout_id": g(3),
+        "statut_coros": g(4),
+        "statut_seance": g(5),
+        "ressentis": g(6),
+        "charge_coros": g(7),
+        "timestamp": g(8),
+    }
 
 
 def append_coros_log(svc, date_iso: str, direction: str, coros_id: str,
@@ -205,20 +263,24 @@ def _fitness_row_to_dict(r: list[str]) -> dict:
     }
 
 
-def cmd_status(days_back: int = 2, days_ahead: int = 7) -> dict:
+def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int = 14) -> dict:
     svc = sb.get_sheets_service()
     rows = sb.get_all_rows()
     log = get_coros_log(svc)
     fit_log = get_fitness_log(svc)
+    muscu_rows = get_muscu_rows(svc)
+    lib_rows = get_library_rows(svc)
 
     kmc = sb.km_jour_col(rows)
     tc = _header_col(rows, "type", sb.COL_TYPE)
     nc = _header_col(rows, "nico", sb.COL_NOTES_NICO)
 
     imported_ids: set[str] = set()
+    imported_strength_ids: set[str] = set()
     load_ids: set[str] = set()
     load_count = 0
     imported_by_date: dict[str, list[str]] = {}
+    imported_strength_by_date: dict[str, list[str]] = {}
     last_pushed_by_date: dict[str, tuple[str, str]] = {}
 
     for r in log[1:]:
@@ -234,9 +296,14 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7) -> dict:
             if cid:
                 imported_ids.add(cid)
             imported_by_date.setdefault(d_iso, []).append(cid or lib)
+        elif direction == "import_strength" and statut == "done":
+            if cid:
+                imported_ids.add(cid)
+                imported_strength_ids.add(cid)
+            imported_strength_by_date.setdefault(d_iso, []).append(cid or lib)
         elif direction == "push" and statut in ("done", "skipped"):
             last_pushed_by_date[d_iso] = (lib, statut)
-        if direction in ("import", "load") and statut == "done" and charge is not None and charge > 0:
+        if direction in ("import", "import_strength", "load") and statut == "done" and charge is not None and charge > 0:
             load_count += 1
             if cid:
                 load_ids.add(cid)
@@ -244,7 +311,13 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7) -> dict:
     today = aujourdhui()
     by_date = {r[0].strip(): r for r in rows[1:] if r and r[0].strip()}
 
-    # 1) Jours récents (J-2..J) sans km saisis → à vérifier dans COROS (DATE EXACTE uniquement)
+    # Index Musculation par date ISO (dernière entrée active pour cette date)
+    muscu_by_date: dict[str, dict] = {}
+    for i, mr in enumerate(muscu_rows[1:], start=2):
+        if mr and mr[0].strip():
+            muscu_by_date[mr[0].strip()] = _muscu_row_to_dict(mr, i)
+
+    # 1) Jours récents (J-2..J) sans km saisis → course à vérifier dans COROS (DATE EXACTE uniquement)
     days_to_import = []
     for delta in range(days_back, -1, -1):
         d = today - timedelta(days=delta)
@@ -267,6 +340,27 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7) -> dict:
             "type": typ,
             "has_ressentis": bool(ress),
             "already_imported": imported_by_date.get(d_iso, []),
+            "has_planned_muscu": d_iso in muscu_by_date,
+        })
+
+    # 1 bis) Jours récents (J-2..J) pour import MUSCULATION (indépendant de km_journee → multi-activité safe)
+    strength_days_to_import = []
+    for delta in range(days_back, -1, -1):
+        d = today - timedelta(days=delta)
+        d_iso = d.isoformat()
+        r = by_date.get(d_iso)
+        seance = r[sb.COL_SEANCE].strip() if r and len(r) > sb.COL_SEANCE else ""
+        typ = r[tc].strip() if r and len(r) > tc else ""
+        m_entry = muscu_by_date.get(d_iso)
+        strength_days_to_import.append({
+            "date": d_iso,
+            "jour": sb.JOURS_FR[d.strftime("%A")],
+            "has_running_same_day": _is_running_workout(seance, typ),
+            "muscu_prevue": bool(m_entry) or ("muscu" in typ.lower() or "renfo" in typ.lower()),
+            "planned_nom": m_entry["nom"] if m_entry else "",
+            "planned_programme": m_entry["programme"] if m_entry else "",
+            "muscu_statut": m_entry["statut_seance"] if m_entry else "",
+            "already_imported_strength": imported_strength_by_date.get(d_iso, []),
         })
 
     # 2) Séances de course à venir (J..J+7) pas encore poussées sur COROS (ou modifiées)
@@ -294,6 +388,59 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7) -> dict:
             "reason": "modifie" if prev else "nouveau",
         })
 
+    # 2 bis) Séances de musculation prévues par Loys (J..J+14) en attente de planification COROS
+    strength_to_push = []
+    max_strength_date = today + timedelta(days=strength_days_ahead)
+    for d_iso, m in sorted(muscu_by_date.items()):
+        try:
+            md = date.fromisoformat(d_iso)
+        except ValueError:
+            continue
+        if md < today or md > max_strength_date:
+            continue
+        if m["statut_coros"].lower() != "pending":
+            continue
+        if m["statut_seance"].lower() not in ("", "planned"):
+            continue
+        r = by_date.get(d_iso)
+        seance = r[sb.COL_SEANCE].strip() if r and len(r) > sb.COL_SEANCE else ""
+        typ = r[tc].strip() if r and len(r) > tc else ""
+        strength_to_push.append({
+            "row_num": m["row_num"],
+            "date": d_iso,
+            "jour": sb.JOURS_FR[md.strftime("%A")],
+            "nom": m["nom"],
+            "programme": m["programme"],
+            "coros_workout_id": m["coros_workout_id"],
+            "has_running_same_day": _is_running_workout(seance, typ),
+            "running_seance": seance if _is_running_workout(seance, typ) else "",
+        })
+
+    # 3) Bibliothèque musculation COROS en cache (pour sélection en 1 clic sur Discord)
+    strength_library = []
+    latest_lib_ts = None
+    for lr in lib_rows[1:]:
+        if not lr or not lr[0].strip():
+            continue
+        ts_s = lr[3].strip() if len(lr) > 3 else ""
+        strength_library.append({
+            "workout_id": lr[0].strip(),
+            "nom": lr[1].strip() if len(lr) > 1 else "",
+            "sport": lr[2].strip() if len(lr) > 2 else "Strength",
+            "timestamp": ts_s,
+        })
+        if ts_s and (latest_lib_ts is None or ts_s > latest_lib_ts):
+            latest_lib_ts = ts_s
+
+    needs_lib_sync = bool(strength_to_push) or (not strength_library)
+    if not needs_lib_sync and latest_lib_ts:
+        try:
+            last_dt = datetime.datetime.strptime(latest_lib_ts, "%Y-%m-%d %H:%M").replace(tzinfo=PARIS)
+            if (datetime.datetime.now(PARIS) - last_dt).total_seconds() > 24 * 3600:
+                needs_lib_sync = True
+        except ValueError:
+            needs_lib_sync = True
+
     last_fitness = _fitness_row_to_dict(fit_log[-1]) if len(fit_log) > 1 else None
     backfill_start = (today - timedelta(weeks=13)).isoformat()
 
@@ -301,7 +448,12 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7) -> dict:
         "today": today.isoformat(),
         "days_to_import": days_to_import,
         "imported_coros_ids": sorted(imported_ids),
+        "strength_days_to_import": strength_days_to_import,
+        "imported_strength_ids": sorted(imported_strength_ids),
         "workouts_to_push": workouts_to_push,
+        "strength_to_push": strength_to_push,
+        "strength_library": strength_library,
+        "needs_strength_library_sync": needs_lib_sync,
         "needs_load_backfill": load_count < 10,
         "load_backfill_since": backfill_start,
         "load_coros_ids": sorted(load_ids),
@@ -356,7 +508,7 @@ def cmd_apply_import(plan: dict) -> dict:
     log = get_coros_log(svc)
     if coros_id:
         for r in log[1:]:
-            if (len(r) >= 5 and r[1].strip().lower() == "import"
+            if (len(r) >= 5 and r[1].strip().lower() in ("import", "import_strength")
                     and r[2].strip() == coros_id and r[4].strip().lower() == "done"):
                 return {"status": "duplicate", "coros_id": coros_id, "date": date_iso}
 
@@ -418,6 +570,240 @@ def cmd_mark_pushed(plan: dict) -> dict:
     return {"status": "marked", "date": date_iso, "coros_id": coros_id}
 
 
+def build_coros_strength_discord_payload(date_iso: str, nom: str, preview: str,
+                                         training_load=None) -> dict:
+    """Message Discord post-synchro COROS MUSCULATION avec bouton ressentis dédié.
+    Le custom_id `btn_coros_muscu_ressentis` est géré par CorosMuscuRessentisView dans bot.py."""
+    d = date.fromisoformat(date_iso)
+    jour_fr = sb.JOURS_FR[d.strftime("%A")]
+    date_fr = d.strftime("%d/%m/%Y")
+    tl_str = _fmt_num(training_load)
+    charge_part = f" · ⚡ **Charge : {tl_str}**" if tl_str else ""
+    titre = f" — **{nom}**" if nom else ""
+    corps = "\n".join(f"> {l}" for l in preview.strip().splitlines()) if preview.strip() else "> **Séance musculation terminée**"
+    return {
+        "content": (
+            f"💪⌚ <@{sb.USER_ID}> Séance musculation COROS synchronisée automatiquement !\n\n"
+            f"**📅 {jour_fr} {date_fr}**{titre}{charge_part}\n"
+            f"{corps}\n\n"
+            f"Notée séparément de ta course (km intacts). Ajoute tes ressentis muscu en 1 clic 👇"
+        ),
+        "components": [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 1,
+                        "label": "📝 Ajouter mes ressentis muscu",
+                        "custom_id": "btn_coros_muscu_ressentis",
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def cmd_sync_library(plan: dict) -> dict:
+    """Met à jour l'onglet « Biblio COROS » avec les séances musculation existantes
+    dans la bibliothèque COROS (renvoyées par queryWorkoutLibrary sportType=4)."""
+    items = plan.get("items") if isinstance(plan, dict) else plan
+    if not isinstance(items, list):
+        return {"status": "error", "error": "items doit être une liste"}
+
+    svc = sb.get_sheets_service()
+    ensure_library_sheet(svc)
+    ts = datetime.datetime.now(PARIS).strftime("%Y-%m-%d %H:%M")
+
+    values = [LIB_HEADERS]
+    seen: set[str] = set()
+    for it in items:
+        wid = str(it.get("workout_id") or it.get("id") or "").strip()
+        nom = str(it.get("name") or it.get("nom") or "").strip()
+        sport = str(it.get("sport") or "Strength").strip()
+        if not wid or not nom or wid in seen:
+            continue
+        seen.add(wid)
+        values.append([wid, nom[:120], sport[:40], ts])
+
+    svc.spreadsheets().values().clear(
+        spreadsheetId=sb.SPREADSHEET_ID,
+        range=f"'{LIB_SHEET}'!A:D",
+    ).execute()
+    svc.spreadsheets().values().update(
+        spreadsheetId=sb.SPREADSHEET_ID,
+        range=f"'{LIB_SHEET}'!A1:D{len(values)}",
+        valueInputOption="RAW",
+        body={"values": values},
+    ).execute()
+    return {"status": "ok", "count": len(values) - 1}
+
+
+def _find_muscu_row_num(muscu_rows: list[list[str]], date_iso: str) -> int | None:
+    """Retourne le numéro de ligne (1-based) de la dernière entrée Musculation pour date_iso."""
+    found = None
+    for i, r in enumerate(muscu_rows[1:], start=2):
+        if r and r[0].strip() == date_iso:
+            found = i
+    return found
+
+
+def cmd_mark_strength_pushed(plan: dict) -> dict:
+    """Met à jour l'onglet « Musculation » et loggue `push_strength` dans « Suivi COROS »
+    (jamais `push`, afin de ne jamais interférer avec la course du même jour)."""
+    date_iso = str(plan["date"]).strip()
+    nom = str(plan.get("nom") or plan.get("name") or "Musculation").strip()
+    coros_id = str(plan.get("coros_workout_id") or plan.get("coros_id") or "").strip()
+    statut = str(plan.get("status") or "done").strip().lower()
+    note_msg = str(plan.get("discord_note") or "").strip()
+    skip_discord = bool(plan.get("skip_discord", False))
+    row_num = plan.get("row_num")
+
+    svc = sb.get_sheets_service()
+    muscu_rows = get_muscu_rows(svc)
+    ts = datetime.datetime.now(PARIS).strftime("%Y-%m-%d %H:%M")
+
+    if not row_num:
+        row_num = _find_muscu_row_num(muscu_rows, date_iso)
+
+    if row_num and 2 <= int(row_num) <= len(muscu_rows):
+        idx = int(row_num) - 1
+        cur = list(muscu_rows[idx])
+        while len(cur) < len(MUSCU_HEADERS):
+            cur.append("")
+        if coros_id:
+            cur[3] = coros_id
+        cur[4] = statut
+        cur[8] = ts
+        svc.spreadsheets().values().update(
+            spreadsheetId=sb.SPREADSHEET_ID,
+            range=f"'{MUSCU_SHEET}'!A{row_num}:I{row_num}",
+            valueInputOption="RAW",
+            body={"values": [cur[:len(MUSCU_HEADERS)]]},
+        ).execute()
+
+    append_coros_log(svc, date_iso, "push_strength", coros_id, nom, statut)
+
+    discord_id = None
+    if not skip_discord:
+        d = date.fromisoformat(date_iso)
+        date_fr = f"{sb.JOURS_FR[d.strftime('%A')]} {d.strftime('%d/%m/%Y')}"
+        if statut == "done":
+            txt = (
+                f"💪⌚ <@{sb.USER_ID}> Séance musculation **{nom}** planifiée sur ton calendrier COROS "
+                f"pour le **{date_fr}** !\n"
+                f"_Ouvre l'app COROS sur ton téléphone pour synchroniser ta montre._"
+            )
+            if note_msg:
+                txt += f"\n{note_msg}"
+            discord_id = sb.send_message(txt).get("id")
+        elif statut == "manual_only":
+            txt = (
+                f"💪 <@{sb.USER_ID}> Ta séance musculation **{nom}** ({date_fr}) est enregistrée dans ton planning.\n"
+                f"ℹ️ _Le MCP officiel COROS ne permet pas encore de créer une séance muscu inédite de zéro : "
+                f"seuls les modèles déjà présents dans ta bibliothèque COROS peuvent être planifiés automatiquement. "
+                f"Crée tes modèles types une fois dans l'app COROS et ils apparaîtront en 1 clic dans Discord !_"
+            )
+            if note_msg:
+                txt += f"\n{note_msg}"
+            discord_id = sb.send_message(txt).get("id")
+
+    return {"status": "marked", "date": date_iso, "statut_coros": statut, "coros_id": coros_id, "discord_message_id": discord_id}
+
+
+def cmd_apply_strength_import(plan: dict) -> dict:
+    """Importe une séance de musculation terminée depuis COROS :
+    - anti-doublon par coros_id ;
+    - écrit dans l'onglet « Musculation » (Statut_Seance=done, Ressentis, Charge) ;
+    - ajoute en append une ligne propre « 💪 COROS Muscu — ... » en col F de « Données Loys »
+      SANS JAMAIS toucher Km_journee (col H) ni écraser les splits course ;
+    - enregistre la charge dans « Suivi COROS » (direction=import_strength) ;
+    - notifie Discord avec le bouton « 📝 Ajouter mes ressentis muscu »."""
+    date_iso = str(plan["date"]).strip()
+    coros_id = str(plan.get("coros_id") or "").strip()
+    nom = str(plan.get("nom") or plan.get("name") or "Musculation").strip()
+    tl_raw = plan.get("training_load") if "training_load" in plan else plan.get("charge")
+    summary = str(plan.get("summary") or "").strip()
+    preview = str(plan.get("discord_preview") or summary).strip()
+    skip_discord = bool(plan.get("skip_discord", False))
+
+    svc = sb.get_sheets_service()
+    log = get_coros_log(svc)
+    if coros_id:
+        for r in log[1:]:
+            if (len(r) >= 5 and r[1].strip().lower() in ("import", "import_strength")
+                    and r[2].strip() == coros_id and r[4].strip().lower() == "done"):
+                return {"status": "duplicate", "coros_id": coros_id, "date": date_iso}
+
+    tl_str = _fmt_num(tl_raw)
+    if summary and not summary.startswith("💪"):
+        summary = f"💪 {summary}"
+    if summary and tl_str and "charge" not in summary.lower():
+        summary = f"{summary} · Charge : {tl_str}"
+
+    ts = datetime.datetime.now(PARIS).strftime("%Y-%m-%d %H:%M")
+
+    # 1) Mise à jour / ajout dans l'onglet « Musculation »
+    muscu_rows = get_muscu_rows(svc)
+    row_num = _find_muscu_row_num(muscu_rows, date_iso)
+    if row_num:
+        cur = list(muscu_rows[row_num - 1])
+        while len(cur) < len(MUSCU_HEADERS):
+            cur.append("")
+        if not cur[1].strip():
+            cur[1] = nom
+        cur[5] = "done"
+        existing_m_ress = cur[6].strip()
+        if summary:
+            cur[6] = f"{existing_m_ress}\n\n{summary}" if existing_m_ress else summary
+        if tl_str:
+            cur[7] = tl_str
+        cur[8] = ts
+        svc.spreadsheets().values().update(
+            spreadsheetId=sb.SPREADSHEET_ID,
+            range=f"'{MUSCU_SHEET}'!A{row_num}:I{row_num}",
+            valueInputOption="RAW",
+            body={"values": [cur[:len(MUSCU_HEADERS)]]},
+        ).execute()
+    else:
+        new_m = [date_iso, nom, "", "", "done", "done", summary, tl_str, ts]
+        svc.spreadsheets().values().append(
+            spreadsheetId=sb.SPREADSHEET_ID,
+            range=f"'{MUSCU_SHEET}'!A:I",
+            valueInputOption="RAW",
+            insertDataOption="INSERT_ROWS",
+            body={"values": [new_m]},
+        ).execute()
+
+    # 2) Append propre dans « Données Loys » col F (pour visibilité coach Nico), SANS toucher col H (km)
+    rows = sb.get_all_rows()
+    idx = sb.find_row_for_date(rows, date_iso)
+    if idx is not None and summary:
+        row = rows[idx]
+        existing_ress = row[sb.COL_RESSENTIS].strip() if len(row) > sb.COL_RESSENTIS else ""
+        new_ress = f"{existing_ress}\n\n{summary}" if existing_ress else summary
+        with contextlib.redirect_stdout(sys.stderr):
+            sb.update_cell(svc, idx, sb.COL_RESSENTIS, new_ress, parse=False)
+
+    # 3) Trace + charge dans « Suivi COROS » (alimente le graphique bleu hebdo)
+    append_coros_log(svc, date_iso, "import_strength", coros_id, (summary or nom)[:180], "done", charge=tl_str or None)
+
+    discord_id = None
+    if not skip_discord:
+        payload = build_coros_strength_discord_payload(date_iso, nom, preview, training_load=tl_str)
+        sent = sb.send_payload(payload)
+        discord_id = sent.get("id")
+
+    return {
+        "status": "imported_strength",
+        "date": date_iso,
+        "coros_id": coros_id,
+        "nom": nom,
+        "training_load": tl_str,
+        "discord_message_id": discord_id,
+    }
+
+
 def cmd_record_load(plan: dict) -> dict:
     """Enregistre en lot des charges d'entraînement (backfill historique ou sorties
     déjà saisies manuellement dans Données Loys) dans Suivi COROS sans doublon."""
@@ -435,7 +821,7 @@ def cmd_record_load(plan: dict) -> dict:
             continue
         direction = r[1].strip().lower()
         cid = r[2].strip()
-        if direction in ("import", "load") and cid:
+        if direction in ("import", "import_strength", "load") and cid:
             row_by_cid[cid] = (i, r)
 
     ts = datetime.datetime.now(PARIS).strftime("%Y-%m-%d %H:%M")
@@ -618,7 +1004,10 @@ def main():
     parser.add_argument("--days-back", type=int, default=2)
     parser.add_argument("--days-ahead", type=int, default=7)
     parser.add_argument("--apply-import", action="store_true")
+    parser.add_argument("--apply-strength-import", action="store_true")
     parser.add_argument("--mark-pushed", action="store_true")
+    parser.add_argument("--mark-strength-pushed", action="store_true")
+    parser.add_argument("--sync-library", action="store_true")
     parser.add_argument("--record-load", action="store_true")
     parser.add_argument("--update-fitness", action="store_true")
     args = parser.parse_args()
@@ -627,8 +1016,14 @@ def main():
         out = cmd_status(days_back=args.days_back, days_ahead=args.days_ahead)
     elif args.apply_import:
         out = cmd_apply_import(json.load(sys.stdin))
+    elif args.apply_strength_import:
+        out = cmd_apply_strength_import(json.load(sys.stdin))
     elif args.mark_pushed:
         out = cmd_mark_pushed(json.load(sys.stdin))
+    elif args.mark_strength_pushed:
+        out = cmd_mark_strength_pushed(json.load(sys.stdin))
+    elif args.sync_library:
+        out = cmd_sync_library(json.load(sys.stdin))
     elif args.record_load:
         out = cmd_record_load(json.load(sys.stdin))
     elif args.update_fitness:
