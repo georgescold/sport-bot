@@ -613,13 +613,13 @@ def generate_chart(sorted_weeks) -> io.BytesIO:
         if d.month != last_month:
             x_ticks.append(i); x_labels.append(MOIS_ABBR[d.month]); last_month = d.month
 
-    BG = "#191919"; ORANGE = "#FC4C02"; CYAN = "#00D2D3"
+    BG = "#191919"; ORANGE = "#FC4C02"; BLUE = "#3B82F6"
     if has_load:
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 7.2), sharex=False)
         fig.patch.set_facecolor(BG)
         _draw_panel(ax1, x, kms, ORANGE, "km", "Volume hebdomadaire (km)",
                     x_ticks, x_labels, show_x_labels=False)
-        _draw_panel(ax2, x, charges, CYAN, "", "Charge d'entraînement hebdomadaire (COROS)",
+        _draw_panel(ax2, x, charges, BLUE, "", "Charge d'entraînement hebdomadaire (COROS)",
                     x_ticks, x_labels, show_x_labels=True)
     else:
         fig, ax1 = plt.subplots(figsize=(11, 4.5))
