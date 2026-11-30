@@ -99,12 +99,12 @@ def seance_type(seance: str) -> str:
     t = (seance or "").strip().lower()
     if not t:
         return ""
-    if t.startswith("repos"):
-        return "Repos"
     if "renfo" in t or "muscu" in t:
         return "Renfo"
     if "mobilit" in t:
         return "Mobilité"
+    if t.startswith("repos"):
+        return "Repos"
     return "Footing"   # toute séance de course (footing, gammes, fractionné, côtes…)
 
 def backfill_types(rows, service=None) -> int:
@@ -389,11 +389,12 @@ def format_sheet_context(rows) -> str:
         date_s = row[0].strip() if len(row) > 0 else ""
         jour   = row[1].strip() if len(row) > 1 else ""
         seance = row[2].strip() if len(row) > 2 else ""
+        typ    = row[COL_TYPE].strip() if len(row) > COL_TYPE else ""
         ress   = row[5].strip() if len(row) > 5 else ""
         km     = row[kmc].strip() if len(row) > kmc else ""
         lines.append(
             f"{date_s} | {jour} | Séance: {seance or '-'} | "
-            f"Ressentis: {ress or '-'} | Km: {km or '-'}"
+            f"Type: {typ or '-'} | Ressentis: {ress or '-'} | Km: {km or '-'}"
         )
     return "\n".join(lines[-60:])
 

@@ -114,12 +114,12 @@ def seance_type(seance: str) -> str:
     t = (seance or "").strip().lower()
     if not t:
         return ""
-    if t.startswith("repos"):
-        return "Repos"
     if "renfo" in t or "muscu" in t:
         return "Renfo"
     if "mobilit" in t:
         return "Mobilité"
+    if t.startswith("repos"):
+        return "Repos"
     return "Footing"   # toute séance de course (footing, gammes, fractionné, côtes…)
 
 def backfill_types(rows, persist: bool = True) -> int:
@@ -232,6 +232,134 @@ def km_jour_col(rows, default: int = COL_KM_JOUR) -> int:
                 return i
     return default
 
+def type_seance_col(rows, default: int = COL_TYPE) -> int:
+    """Index 0-based de la colonne « Type séance », résolu via l'en-tête.
+    Robuste aux décalages de colonnes. Fallback : COL_TYPE (E)."""
+    if rows and rows[0]:
+        for i, raw in enumerate(rows[0]):
+            n = (raw or "").strip().lower()
+            if "type" in n:
+                return i
+    return default
+
+
+def type_de_ligne(rows, row_idx) -> str:
+    """Contenu de la colonne « Type séance » (col E) pour une ligne donnée."""
+    if row_idx is None or row_idx >= len(rows):
+        return ""
+    tc  = type_seance_col(rows)
+    row = rows[row_idx]
+    return row[tc].strip() if len(row) > tc else ""
+
+
+# Types de course à pied (toujours détaillés en col C quand il y a une sortie) :
+# ils classent la séance de course et ne sont pas des compléments cachés à ajouter.
+_TYPES_COURSE = {
+    "footing", "course",
+    "puissance aérobie", "puissance aerobie",
+    "capacité aérobie", "capacite aerobie",
+    "puissance anaérobie lactique", "puissance anaerobie lactique",
+    "capacité anaérobie lactique", "capacite anaerobie lactique",
+}
+
+_EMOJIS_COMPLEMENT = (
+    ("muscu",   "💪"),
+    ("renfo",   "💪"),
+    ("mobilit", "🧘"),
+    ("étir",    "🧘"),
+    ("etir",    "🧘"),
+    ("gainage", "🧱"),
+    ("vélo",    "🚴"),
+    ("velo",    "🚴"),
+    ("natation","🏊"),
+)
+
+
+def tags_type(type_seance: str) -> list[str]:
+    """Découpe « Type séance » (ex: 'Footing, Musculation') en tags propres."""
+    return [t.strip() for t in (type_seance or "").split(",") if t.strip()]
+
+
+def _emoji_complement(tag: str) -> str:
+    low = tag.lower()
+    for cle, emo in _EMOJIS_COMPLEMENT:
+        if cle in low:
+            return emo
+    return "➕"
+
+
+def _tag_deja_dans_seance(tag: str, seance_low: str) -> bool:
+    """True si le libellé en col C mentionne déjà ce complément."""
+    t = tag.lower()
+    if t in seance_low:
+        return True
+    if t.startswith(("muscu", "renfo")) and ("muscu" in seance_low or "renfo" in seance_low):
+        return True
+    if t.startswith("mobilit") and "mobilit" in seance_low:
+        return True
+    return False
+
+
+def complements_type(seance: str, type_seance: str) -> list[str]:
+    """Tags non-course / non-repos présents dans « Type séance » (col E) mais
+    absents du libellé en col C (ex: 'Footing, Musculation' ou 'Repos, Mobilité')."""
+    seance_low = (seance or "").strip().lower()
+    if "non réalisée" in seance_low:
+        return []
+    extras = []
+    for tag in tags_type(type_seance):
+        low = tag.lower()
+        if low == "repos" or low in _TYPES_COURSE:
+            continue
+        if _tag_deja_dans_seance(tag, seance_low):
+            continue
+        extras.append(tag)
+    return extras
+
+
+def _est_libelle_repos(seance: str) -> bool:
+    """True si le libellé en col C dit uniquement « repos » (sans autre précision)."""
+    return (seance or "").strip().lower().rstrip(".") == "repos"
+
+
+def seance_texte(seance: str, type_seance: str = "") -> str:
+    """Libellé complet sur une ligne (col C + compléments de col E).
+    Utilisé pour le récap semaine, la surveillance des modifs et les fallbacks."""
+    s = (seance or "").strip()
+    extras = complements_type(s, type_seance)
+    if not extras:
+        return s
+    extras_fmt = " + ".join(f"{_emoji_complement(t)} {t}" for t in extras)
+    if s and not _est_libelle_repos(s):
+        return f"{s} + {extras_fmt}"
+    a_repos = _est_libelle_repos(s) or any(
+        t.lower() == "repos" for t in tags_type(type_seance)
+    )
+    return f"Repos course + {extras_fmt}" if a_repos else extras_fmt
+
+
+def bloc_seance(seance: str, type_seance: str = "") -> str:
+    """Bloc cité Discord de la séance du jour (col C + compléments col E mis en avant)."""
+    s = (seance or "").strip()
+    extras = complements_type(s, type_seance)
+    lignes = []
+    if s and not (extras and _est_libelle_repos(s)):
+        if "\n" in s:
+            lignes.extend(f"> {l}" for l in s.splitlines())
+        else:
+            lignes.append(f"> **{s}**")
+        for tag in extras:
+            lignes.append(f"> {_emoji_complement(tag)} **+ {tag}**")
+        return "\n".join(lignes)
+    if extras:
+        a_repos = _est_libelle_repos(s) or any(
+            t.lower() == "repos" for t in tags_type(type_seance)
+        )
+        corps = " + ".join(f"{_emoji_complement(t)} **{t}**" for t in extras)
+        return f"> {corps}" + (" _(repos course)_" if a_repos else "")
+    return f"> **{s}**" if s else ""
+
+
 def notes_nico_col(rows, default: int = COL_NOTES_NICO) -> int:
     """Index 0-based de la colonne « Notes Nico » (coach), résolu via l'en-tête.
     Robuste aux décalages de colonnes. Fallback : COL_NOTES_NICO (G)."""
@@ -281,14 +409,16 @@ def parse_date(text):
 def format_sheet_context(rows) -> str:
     lines = []
     kmc = km_jour_col(rows)
+    tc  = type_seance_col(rows)
     for row in rows[1:]:
         if not row or not row[0].strip(): continue
         date_s = row[0].strip() if len(row) > 0 else ""
         jour   = row[1].strip() if len(row) > 1 else ""
         seance = row[2].strip() if len(row) > 2 else ""
+        typ    = row[tc].strip() if len(row) > tc else ""
         ress   = row[5].strip() if len(row) > 5 else ""
         km     = row[kmc].strip() if len(row) > kmc else ""
-        lines.append(f"{date_s} | {jour} | Séance: {seance or '-'} | Ressentis: {ress or '-'} | Km: {km or '-'}")
+        lines.append(f"{date_s} | {jour} | Séance: {seance or '-'} | Type: {typ or '-'} | Ressentis: {ress or '-'} | Km: {km or '-'}")
     return "\n".join(lines[-60:])
 
 # ── GRAPHIQUE STRAVA-LIKE ─────────────────────────────────────────────────────
@@ -297,6 +427,7 @@ WEEKS_WINDOW = 13   # ~3 mois affichés (1 trimestre), 1 point = 1 semaine (vue 
 def get_weekly_data():
     rows  = get_rows()
     kmc   = km_jour_col(rows)
+    tc    = type_seance_col(rows)
     today = aujourdhui()
     week_start = today - datetime.timedelta(days=today.weekday())   # lundi de la semaine en cours
     week_end   = week_start + datetime.timedelta(days=6)
@@ -315,9 +446,11 @@ def get_weekly_data():
             try: km_val = float(row[kmc].strip().replace(",","."))
             except: pass
         seance = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else ""
+        typ    = row[tc].strip()         if len(row) > tc         else ""
+        ress   = row[COL_RESSENTIS].strip() if len(row) > COL_RESSENTIS else ""
         km_by_week[wk] = km_by_week.get(wk, 0.0) + km_val
-        is_rest = est_repos(seance) or "Non réalisée" in seance
-        if km_val > 0 or (not is_rest and seance):
+        is_rest = est_repos(seance, typ) or "Non réalisée" in seance
+        if km_val > 0 or (not is_rest and (seance or ress)):
             seances_by_week[wk] = seances_by_week.get(wk, 0) + 1
 
     data_weeks = sorted(km_by_week)     # semaines présentes dans le sheet (toutes ≤ semaine en cours)
@@ -383,11 +516,13 @@ class RessentisModal(ui.Modal, title="🏃 Ta séance du jour"):
     km = ui.TextInput(label="Kilomètres réalisés",
         placeholder="Ex: 5.2", min_length=1, max_length=10)
 
-    def __init__(self, row_index, km_col=COL_KM_JOUR, jour: date = None):
+    def __init__(self, row_index, km_col=COL_KM_JOUR, jour: date = None, default_km: str = None):
         super().__init__()
         self.row_index = row_index
         self.km_col    = km_col   # colonne km_journee résolue par en-tête
         self.jour      = jour
+        if default_km is not None:
+            self.km.default = default_km
 
     async def on_submit(self, interaction: discord.Interaction):
         r = str(self.ressentis); k = str(self.km).replace(",", ".")
@@ -410,16 +545,19 @@ class RessentisModal(ui.Modal, title="🏃 Ta séance du jour"):
 # passage se contente de reprendre la photo, sans notifier.
 _annonce: dict = {}
 
-def set_annonce(seance: str, note: str = "", d: str = None):
-    """Mémorise l'état annoncé. À appeler APRÈS chaque écriture du bot en col C,
+def set_annonce(seance: str, note: str = "", d: str = None, type_seance: str = ""):
+    """Mémorise l'état annoncé. À appeler APRÈS chaque écriture du bot en col C/E,
     sinon la surveillance prendrait le bot lui-même pour le coach."""
     _annonce.update({"date":   d or aujourdhui().isoformat(),
                      "seance": (seance or "").strip(),
+                     "type":   (type_seance or "").strip(),
                      "note":   (note or "").strip()})
 
 
-def est_repos(seance: str) -> bool:
-    """Journée sans séance de course programmée (case vide ou repos)."""
+def est_repos(seance: str, type_seance: str = "") -> bool:
+    """Journée de repos complet : aucune séance (ni course, ni muscu, ni mobilité…)."""
+    if any(t.lower() != "repos" for t in tags_type(type_seance)):
+        return False
     return (not (seance or "").strip()) or seance_type(seance) == "Repos"
 
 
@@ -453,7 +591,7 @@ async def programmer_seance_repos(interaction: discord.Interaction, jour: date,
     await asyncio.to_thread(write_cell, row_idx, COL_TYPE, typ)
     invalidate_seance_cache()
     if jour == aujourdhui():
-        set_annonce(texte, _annonce.get("note", ""))
+        set_annonce(texte, _annonce.get("note", ""), type_seance=typ)
     await interaction.response.edit_message(
         content=(f"{emoji} <@{DISCORD_USER_ID}> C'est noté dans le planning !\n\n"
                  f"**📅 Séance : {JOURS_FR[jour.strftime('%A')]} {jour.strftime('%d/%m/%Y')}**\n"
@@ -555,7 +693,16 @@ class SeanceView(ui.View):
             await interaction.response.send_message(
                 f"❌ Aucune séance trouvée pour le {jour.strftime('%d/%m')}.", ephemeral=True)
             return
-        await interaction.response.send_modal(RessentisModal(row_idx, km_jour_col(rows), jour))
+        row        = rows[row_idx]
+        seance_txt = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else ""
+        typ_txt    = type_de_ligne(rows, row_idx)
+        sans_course = (
+            not any(t.lower() in _TYPES_COURSE for t in tags_type(typ_txt))
+            and (not seance_txt or seance_type(seance_txt) in ("Repos", "Renfo", "Mobilité"))
+        )
+        await interaction.response.send_modal(
+            RessentisModal(row_idx, km_jour_col(rows), jour,
+                           default_km="0" if sans_course else None))
 
     @ui.button(label="❌ Non réalisée", style=discord.ButtonStyle.danger, custom_id="btn_non_realise")
     async def non_realise(self, interaction: discord.Interaction, button: ui.Button):
@@ -564,12 +711,15 @@ class SeanceView(ui.View):
             await interaction.response.send_message(
                 f"❌ Aucune séance trouvée pour le {jour.strftime('%d/%m')}.", ephemeral=True)
             return
-        seance_txt = rows[row_idx][COL_SEANCE].strip() if len(rows[row_idx]) > COL_SEANCE else ""
-        await asyncio.to_thread(write_cell, row_idx, COL_SEANCE,
-                                f"{seance_txt} - ❌ Non réalisée")
+        row        = rows[row_idx]
+        seance_txt = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else ""
+        typ_txt    = type_de_ligne(rows, row_idx)
+        base       = seance_txt or " + ".join(complements_type(seance_txt, typ_txt))
+        nouveau    = f"{base} - ❌ Non réalisée"
+        await asyncio.to_thread(write_cell, row_idx, COL_SEANCE, nouveau)
         invalidate_seance_cache()
         if jour == aujourdhui():   # une veille modifiée ne doit pas fausser la surveillance du jour
-            set_annonce(f"{seance_txt} - ❌ Non réalisée", _annonce.get("note", ""))
+            set_annonce(nouveau, _annonce.get("note", ""), type_seance=typ_txt)
         await interaction.response.edit_message(
             content=(f"<@{DISCORD_USER_ID}> Pas de souci, c'est noté ! 💪\n"
                      f"Séance marquée comme non réalisée. À demain !"),
@@ -592,7 +742,7 @@ def invalidate_seance_cache():
     _seance_cache.clear()
 
 async def get_today_seance() -> dict:
-    """Renvoie {"date", "row_idx", "seance", "jour"} pour aujourd'hui (avec cache)."""
+    """Renvoie {"date", "row_idx", "seance", "type", "jour"} pour aujourd'hui (avec cache)."""
     today_str = aujourdhui().isoformat()
     if _seance_cache.get("date") == today_str:
         return _seance_cache
@@ -600,10 +750,11 @@ async def get_today_seance() -> dict:
     await asyncio.to_thread(backfill_dates, rows)   # complète les dates col A manquantes
     await asyncio.to_thread(backfill_types, rows)   # remplit la col E (type) si vide
     row_idx = find_row(rows, today_str)
-    info = {"date": today_str, "row_idx": row_idx, "seance": "", "jour": ""}
+    info = {"date": today_str, "row_idx": row_idx, "seance": "", "type": "", "jour": ""}
     if row_idx is not None:
         row = rows[row_idx]
         info["seance"] = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else ""
+        info["type"]   = type_de_ligne(rows, row_idx)
         info["jour"]   = (row[COL_JOUR].strip() if len(row) > COL_JOUR else ""
                           ) or JOURS_FR[aujourdhui().strftime("%A")]
     _seance_cache.clear()
@@ -617,18 +768,21 @@ async def build_seance_response():
     date_fr = aujourdhui().strftime("%d/%m/%Y")
     if info["row_idx"] is None:
         return (f"<@{DISCORD_USER_ID}> Aucune séance trouvée pour aujourd'hui ({info['date']}) 🤔", None)
-    # Note du coach relue à chaque appel, JAMAIS mise en cache : le cache de séance
-    # n'est invalidé que quand le bot modifie lui-même la séance, or Nico peut
-    # ajouter une note dans le sheet à n'importe quel moment de la journée.
-    rows = await asyncio.to_thread(get_rows)
-    note = await asyncio.to_thread(note_coach, rows, info["row_idx"])
-    if est_repos(info["seance"]):
+    # Relecture fraîche de la ligne (séance, type, note du coach) : Nico peut
+    # ajouter une note ou cocher « Musculation » / « Mobilité » en col E à tout moment.
+    rows    = await asyncio.to_thread(get_rows)
+    row_idx = info["row_idx"]
+    row     = rows[row_idx] if row_idx < len(rows) else []
+    seance  = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else info["seance"]
+    typ     = type_de_ligne(rows, row_idx) if row else info.get("type", "")
+    note    = await asyncio.to_thread(note_coach, rows, row_idx)
+    if est_repos(seance, typ):
         return ((f"😴 <@{DISCORD_USER_ID}> Aujourd'hui c'est repos !\n\n"
                  f"**📅 Repos : {info['jour']} {date_fr}**"
                  f"{bloc_note(note)}\n\n"
                  f"Tu veux quand même faire une séance ? 👇"), ReposView())
     content = (f"🏃 Hey <@{DISCORD_USER_ID}> ! N'oublie pas de t'entraîner ! 💪\n\n"
-               f"**📅 Séance : {info['jour']} {date_fr}**\n> **{info['seance']}**"
+               f"**📅 Séance : {info['jour']} {date_fr}**\n{bloc_seance(seance, typ)}"
                f"{bloc_note(note)}\n\n"
                f"Clique sur un bouton une fois ta séance terminée 👇")
     return (content, SeanceView())
@@ -648,6 +802,7 @@ def lignes_semaine(rows, today: date):
     Partagé par !seance semaine et par le bloc du lundi matin.
     Renvoie (lundi, dimanche, lignes)."""
     kmc   = km_jour_col(rows)
+    tc    = type_seance_col(rows)
     week_start = today - datetime.timedelta(days=today.weekday())   # lundi
     week_end   = week_start + datetime.timedelta(days=6)
     nc    = notes_nico_col(rows)
@@ -658,13 +813,15 @@ def lignes_semaine(rows, today: date):
         row     = by_date.get(d.isoformat())
         jour_fr = JOURS_FR[d.strftime("%A")]
         seance  = row[COL_SEANCE].strip() if row and len(row) > COL_SEANCE else ""
+        typ     = row[tc].strip()         if row and len(row) > tc         else ""
         km      = row[kmc].strip()        if row and len(row) > kmc        else ""
-        if not seance:
+        texte   = seance_texte(seance, typ)
+        if not texte:
             body = "_rien de programmé_"
-        elif "repos" in seance.lower():
-            body = f"{seance} 😴"
+        elif est_repos(seance, typ):
+            body = f"{texte} 😴"
         else:
-            body = f"{seance} (✅ {km} km)" if km else seance
+            body = f"{texte} (✅ {km} km)" if km else texte
         marker = "👉 " if d == today else ""
         lines.append(f"{marker}**{jour_fr} {d.strftime('%d/%m')}** : {body}")
         # Note du coach en version compacte : sur 7 jours, les notes intégrales
@@ -814,7 +971,7 @@ async def apply_programme(date_raw: str, seance: str) -> str:
     await asyncio.to_thread(write_cell, row_idx, COL_SEANCE, seance)
     if date_iso == aujourdhui().isoformat():
         invalidate_seance_cache()
-        set_annonce(seance, _annonce.get("note", ""))
+        set_annonce(seance, _annonce.get("note", ""), type_seance=type_de_ligne(rows, row_idx))
     try:
         d = date.fromisoformat(date_iso)
         affiche = f"{JOURS_FR[d.strftime('%A')]} {d.strftime('%d/%m/%Y')}"
@@ -925,10 +1082,11 @@ async def evening_check_task():
 
     row        = rows[row_idx]
     seance_txt = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else ""
+    typ_txt    = type_de_ligne(rows, row_idx)
 
-    # Case vide ou repos → dernier rappel neutre, pas de tag. La journée reste
+    # Case vide ou repos complet → dernier rappel neutre, pas de tag. La journée reste
     # ouverte : on laisse les boutons pour ajouter une séance.
-    if est_repos(seance_txt):
+    if est_repos(seance_txt, typ_txt):
         await channel.send(
             content=(f"😴 Dernier rappel : pas de séance programmée aujourd'hui, "
                      f"bonne récupération ! 🛋️\n"
@@ -947,7 +1105,7 @@ async def evening_check_task():
     view = SeanceView()
     await channel.send(
         content=(f"⏰ <@{DISCORD_USER_ID}> Dernier rappel : tu n'as pas encore renseigné ta séance ! 👀\n\n"
-                 f"**📅 Rappel : {today_day} {date_fr}**\n> **{seance_txt}**"
+                 f"**📅 Rappel : {today_day} {date_fr}**\n{bloc_seance(seance_txt, typ_txt)}"
                  f"{bloc_note(note_coach(rows, row_idx))}\n\n"
                  f"Valide ta séance avant de dormir 👇"),
         view=view)
@@ -1025,13 +1183,14 @@ async def morning_reminder_task():
         print(f"⚠️ Rappel matin : aucune ligne pour {today_str}"); return
 
     row     = rows[row_idx]
-    seance  = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else "Repos"
+    seance  = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else ""
+    typ     = type_de_ligne(rows, row_idx)
     jour    = row[COL_JOUR].strip()   if len(row) > COL_JOUR   else JOURS_FR[aujourdhui().strftime("%A")]
     date_fr = aujourdhui().strftime("%d/%m/%Y")
 
     note = note_coach(rows, row_idx)   # consigne du coach livrée AVEC la séance
-    if est_repos(seance):
-        # Jour de repos : on propose une séance plutôt que d'envoyer un rappel vide.
+    if est_repos(seance, typ):
+        # Jour de repos complet : on propose une séance plutôt que d'envoyer un rappel vide.
         content = (f"😴 <@{DISCORD_USER_ID}> Aujourd'hui c'est repos !\n\n"
                    f"**📅 Repos : {jour} {date_fr}**"
                    f"{bloc_note(note)}\n\n"
@@ -1040,13 +1199,13 @@ async def morning_reminder_task():
     else:
         content = (f"🏃 Hey <@{DISCORD_USER_ID}> ! N'oublie pas de t'entraîner ! 💪\n\n"
                    f"**📅 Séance : {jour} {date_fr}**\n"
-                   f"> **{seance}**"
+                   f"{bloc_seance(seance, typ)}"
                    f"{bloc_note(note)}\n\n"
                    f"Clique sur un bouton une fois ta séance terminée 👇")
         view = SeanceView()
     try:
         await channel.send(content=content, view=view)
-        set_annonce(seance, note)   # point de départ de la surveillance du jour
+        set_annonce(seance, note, type_seance=typ)   # point de départ de la surveillance du jour
     except Exception as e:
         print(f"⚠️ Rappel matin (envoi) : {e}")
 
@@ -1061,9 +1220,10 @@ WATCH_DEBUT, WATCH_FIN = 9, 24        # fenêtre de surveillance, heures de Pari
 
 @tasks.loop(minutes=30)
 async def seance_watch_task():
-    """Prévient Loys si la séance du jour (col C) ou la consigne du coach (col G)
-    change APRÈS le rappel de 8h00. Nico retouche parfois le planning en cours de
-    journée : sans ça, Loys part sur la séance annoncée le matin."""
+    """Prévient Loys si la séance du jour (col C), son type complémentaire (col E :
+    Musculation, Mobilité…) ou la consigne du coach (col G) change APRÈS le rappel
+    de 8h00. Nico retouche parfois le planning en cours de journée : sans ça, Loys
+    part sur la séance annoncée le matin."""
     now = datetime.datetime.now(PARIS)
     if not (WATCH_DEBUT <= now.hour < WATCH_FIN):
         return
@@ -1080,26 +1240,31 @@ async def seance_watch_task():
 
     row    = rows[row_idx]
     seance = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else ""
+    typ    = type_de_ligne(rows, row_idx)
     note   = note_coach(rows, row_idx)
 
     # Premier passage de la journée (ou après un redéploiement) : on prend la
     # photo sans rien annoncer, on ne sait pas ce qui a changé avant.
     if _annonce.get("date") != today_str:
-        set_annonce(seance, note, today_str)
+        set_annonce(seance, note, today_str, type_seance=typ)
         return
 
-    avant, avant_note = _annonce.get("seance", ""), _annonce.get("note", "")
-    if seance == avant and note == avant_note:
+    avant      = _annonce.get("seance", "")
+    avant_type = _annonce.get("type", "")
+    avant_note = _annonce.get("note", "")
+    eff        = seance_texte(seance, typ)
+    avant_eff  = seance_texte(avant, avant_type)
+    if eff == avant_eff and note == avant_note:
         return
 
-    set_annonce(seance, note, today_str)
+    set_annonce(seance, note, today_str, type_seance=typ)
     invalidate_seance_cache()
 
     blocs = []
-    if seance != avant:
+    if eff != avant_eff:
         blocs.append(f"**La séance a changé**\n"
-                     f"> ~~{avant or 'case vide'}~~\n"
-                     f"> **{seance or 'case vide'}**")
+                     f"> ~~{avant_eff or 'case vide'}~~\n"
+                     f"> **{eff or 'case vide'}**")
     if note != avant_note:
         blocs.append("**Nouvelle consigne du coach**" +
                      (bloc_note(note) or f"\n> _consigne retirée_"))
@@ -1107,7 +1272,7 @@ async def seance_watch_task():
     await channel.send(
         content=(f"✏️ <@{DISCORD_USER_ID}> Nico a modifié ta journée depuis le "
                  f"rappel de 8h00 (vu à {heure}) !\n\n" + f"\n\n".join(blocs)),
-        view=ReposView() if est_repos(seance) else SeanceView())
+        view=ReposView() if est_repos(seance, typ) else SeanceView())
 
 
 @seance_watch_task.before_loop
