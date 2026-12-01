@@ -25,7 +25,19 @@ from googleapiclient.discovery import build
 # ──────────────────────────────────────────────
 SPREADSHEET_ID       = "1jCijlZVgIGK-8TCbM9zwv7c3F4BSsMZNlTHV_iMzFPM"
 SHEET_NAME           = "Données Loys"
-DISCORD_TOKEN        = os.environ.get("DISCORD_BOT_TOKEN", "")
+
+def _lire_env_local(nom: str) -> str:
+    val = os.environ.get(nom, "").strip()
+    if val:
+        return val
+    env_f = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if os.path.isfile(env_f):
+        for ligne in open(env_f, encoding="utf-8"):
+            if ligne.strip().startswith(nom + "="):
+                return ligne.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+DISCORD_TOKEN        = _lire_env_local("DISCORD_BOT_TOKEN")
 CHANNEL_ID           = "1513887659339288676"
 USER_ID              = "340479270449315840"
 SERVICE_ACCOUNT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
