@@ -43,6 +43,12 @@ except Exception as _e:              # pragma: no cover
     enzo = None
     print(f"⚠️ Module enzo indisponible : {_e}")
 
+try:
+    import coros_strength_api as coros_api   # envoi direct API COROS Training Hub (musculation)
+except Exception as _e:                      # pragma: no cover
+    coros_api = None
+    print(f"⚠️ Module coros_strength_api indisponible : {_e}")
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -676,6 +682,95 @@ def get_coros_strength_library() -> list[dict]:
     return items
 
 
+def _coros_direct_enabled() -> bool:
+    return bool(coros_api and coros_api.is_configured())
+
+
+def _log_suivi_coros_push_strength(date_iso: str, coros_id: str, nom: str):
+    """Journalise un push musculation direct dans « Suivi COROS » (direction
+    push_strength — jamais « push », pour rester isolé de la course)."""
+    try:
+        svc = sheets_svc()
+        ts = datetime.datetime.now(PARIS).strftime("%Y-%m-%d %H:%M")
+        svc.spreadsheets().values().append(
+            spreadsheetId=SPREADSHEET_ID,
+            range=f"'{COROS_SHEET}'!A:G",
+            valueInputOption="RAW",
+            insertDataOption="INSERT_ROWS",
+            body={"values": [[
+                date_iso, "push_strength", str(coros_id or ""),
+                (nom or "Musculation").strip(), "done", ts, "",
+            ]]},
+        ).execute()
+    except Exception as e:
+        print(f"⚠️ Log Suivi COROS push_strength : {e}")
+
+
+def _sync_biblio_coros_sheet(items: list[dict]):
+    """Met à jour l'onglet « Biblio COROS » à partir de la liste des modèles COROS."""
+    try:
+        svc = sheets_svc()
+        meta = svc.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()
+        titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
+        if LIB_SHEET not in titles:
+            svc.spreadsheets().batchUpdate(
+                spreadsheetId=SPREADSHEET_ID,
+                body={"requests": [{"addSheet": {"properties": {"title": LIB_SHEET}}}]},
+            ).execute()
+        ts = datetime.datetime.now(PARIS).strftime("%Y-%m-%d %H:%M")
+        values = [["Workout_ID", "Nom", "Sport", "Timestamp"]]
+        for it in items:
+            wid = str(it.get("workout_id", "")).strip()
+            nom = str(it.get("nom", "")).strip()
+            if wid and nom:
+                values.append([wid, nom, str(it.get("sport", "Strength") or "Strength"), ts])
+        svc.spreadsheets().values().clear(
+            spreadsheetId=SPREADSHEET_ID, range=f"'{LIB_SHEET}'!A:D"
+        ).execute()
+        svc.spreadsheets().values().update(
+            spreadsheetId=SPREADSHEET_ID,
+            range=f"'{LIB_SHEET}'!A1:D{len(values)}",
+            valueInputOption="RAW",
+            body={"values": values},
+        ).execute()
+    except Exception as e:
+        print(f"⚠️ Synchro Biblio COROS sheet : {e}")
+
+
+def _get_strength_library_live() -> list[dict]:
+    """Récupère les modèles muscu directement depuis COROS Training Hub si configuré,
+    sinon depuis l'onglet « Biblio COROS » du Google Sheet."""
+    if _coros_direct_enabled():
+        try:
+            items = coros_api.list_strength_library()
+            if items:
+                return items
+        except Exception as e:
+            print(f"⚠️ Bibliothèque COROS directe indisponible (fallback sheet) : {e}")
+    return get_coros_strength_library()
+
+
+def _schedule_custom_strength_direct(nom_txt: str, prog_txt: str, date_iso: str) -> dict:
+    """Crée et planifie une séance muscu personnalisée (ou un modèle de la biblio si
+    le programme est vide et que le nom correspond) directement via l'API COROS."""
+    if not prog_txt:
+        lib = coros_api.list_strength_library()
+        norm_q = coros_api._norm(nom_txt)
+        match = next((w for w in lib if coros_api._norm(w["nom"]) == norm_q), None)
+        if match:
+            sched = coros_api.schedule_library_workout(match["workout_id"], date_iso)
+            return {
+                **sched,
+                "mode": "library",
+                "name": match["nom"],
+                "workout_id": match["workout_id"],
+                "exercises": [],
+                "unmatched": [],
+            }
+    res = coros_api.schedule_custom_strength_workout(nom_txt, prog_txt, date_iso)
+    return {**res, "mode": "custom"}
+
+
 def _append_donnees_ressentis(row_index: int, texte: str, rows: list | None = None):
     """Ajoute `texte` en col F (Ressentis) sans écraser le contenu existant
     (splits COROS de la course, autre activité du même jour…)."""
@@ -1146,6 +1241,48 @@ class PlanifMuscuModal(ui.Modal, title="💪 Prévoir ma séance de muscu"):
         date_fr = f"{JOURS_FR[self.jour.strftime('%A')]} {self.jour.strftime('%d/%m/%Y')}"
 
         await interaction.response.defer()
+
+        if _coros_direct_enabled():
+            try:
+                res = await asyncio.to_thread(
+                    _schedule_custom_strength_direct, nom_txt, prog_txt, date_iso
+                )
+                coros_id = (
+                    res.get("workout_id")
+                    or res.get("plan_program_id")
+                    or res.get("id_in_plan")
+                    or res.get("entity_id")
+                    or ""
+                )
+                await asyncio.to_thread(
+                    upsert_muscu_entry, date_iso,
+                    nom=nom_txt, programme=prog_txt,
+                    coros_workout_id=str(coros_id), statut_coros="done", statut_seance="planned",
+                )
+                await asyncio.to_thread(_log_suivi_coros_push_strength, date_iso, str(coros_id), nom_txt)
+
+                details = ""
+                if res.get("mode") == "custom" and res.get("exercises"):
+                    summary = coros_api.format_exercises_summary(res["exercises"])
+                    details = f"\n{summary}"
+                    if res.get("unmatched"):
+                        unm = ", ".join(res["unmatched"][:5])
+                        details += f"\n_ℹ️ Non reconnus par le catalogue COROS (conservés dans le sheet) : {unm}_"
+                await interaction.followup.send(
+                    content=(
+                        f"💪⌚ <@{DISCORD_USER_ID}> **Musculation créée et envoyée sur ton calendrier COROS ({date_fr}) :** **{nom_txt}**"
+                        f"{details}\n\n"
+                        f"✅ **Prête à synchroniser !** Ouvre ton app COROS pour l'envoyer sur ta montre.\n"
+                        f"_Enregistrée dans `Musculation` — ta course du jour reste totalement intacte._"
+                    )
+                )
+                return
+            except Exception as e:
+                print(f"⚠️ Envoi direct COROS muscu échoué ({date_iso}) : {e}")
+                direct_err = str(e)
+        else:
+            direct_err = ""
+
         await asyncio.to_thread(
             upsert_muscu_entry, date_iso,
             nom=nom_txt, programme=prog_txt,
@@ -1158,10 +1295,11 @@ class PlanifMuscuModal(ui.Modal, title="💪 Prévoir ma séance de muscu"):
         prog_bloc = ""
         if prog_txt:
             prog_bloc = "\n" + "\n".join(f"> {l}" for l in prog_txt.splitlines() if l.strip())
+        warn_bloc = f"\n⚠️ _Envoi direct COROS indisponible : {direct_err}_" if direct_err else ""
         await interaction.followup.send(
             content=(
                 f"💪 <@{DISCORD_USER_ID}> **Musculation prévue pour {date_fr} :** **{nom_txt}**"
-                f"{prog_bloc}\n\n"
+                f"{prog_bloc}{warn_bloc}\n\n"
                 f"{_sync_status_line(fired, reason)}\n"
                 f"_Enregistrée dans l'onglet `Musculation` — ta course du jour reste intacte._"
             )
@@ -1195,6 +1333,26 @@ class ChoixBiblioMuscuView(ui.View):
         date_fr = f"{JOURS_FR[self.jour.strftime('%A')]} {self.jour.strftime('%d/%m/%Y')}"
 
         await interaction.response.defer(ephemeral=True)
+        if _coros_direct_enabled():
+            try:
+                await asyncio.to_thread(coros_api.schedule_library_workout, wid, date_iso)
+                await asyncio.to_thread(
+                    upsert_muscu_entry, date_iso,
+                    nom=nom, coros_workout_id=wid, statut_coros="done", statut_seance="planned",
+                )
+                await asyncio.to_thread(_log_suivi_coros_push_strength, date_iso, wid, nom)
+                await interaction.edit_original_response(content="✅ Séance envoyée sur COROS !", view=None)
+                await interaction.channel.send(
+                    content=(
+                        f"💪⌚ <@{DISCORD_USER_ID}> **Musculation envoyée sur ton calendrier COROS ({date_fr}) :** **{nom}** _(modèle COROS)_\n"
+                        f"✅ **Prête à synchroniser !** Ouvre ton app COROS pour l'envoyer sur ta montre.\n"
+                        f"_Ta course du jour reste totalement séparée._"
+                    )
+                )
+                return
+            except Exception as e:
+                print(f"⚠️ Planification directe modèle COROS échouée ({wid}, {date_iso}) : {e}")
+
         await asyncio.to_thread(
             upsert_muscu_entry, date_iso,
             nom=nom, coros_workout_id=wid, statut_coros="pending", statut_seance="planned",
@@ -1316,11 +1474,11 @@ class ChoixNonRealiseView(ui.View):
 
 
 async def _ouvrir_planif_muscu(interaction: discord.Interaction):
-    """Ouvre soit le sélecteur de modèles COROS (si Biblio COROS non vide),
+    """Ouvre soit le sélecteur de modèles COROS (si bibliothèque non vide),
     soit directement la modale PlanifMuscuModal."""
     jour = date_du_message_coros(interaction)
     lib_items, muscu_map = await asyncio.gather(
-        asyncio.to_thread(get_coros_strength_library),
+        asyncio.to_thread(_get_strength_library_live),
         asyncio.to_thread(get_muscu_by_date),
     )
     existing = muscu_map.get(jour.isoformat())
@@ -1461,16 +1619,51 @@ async def programmer_seance_repos(interaction: discord.Interaction, jour: date,
     extra_sync = ""
     view_out: ui.View = SeanceView()
     if muscu_programme is not None:
-        await asyncio.to_thread(
-            upsert_muscu_entry, jour.isoformat(),
-            nom="Musculation", programme=muscu_programme,
-            statut_coros="pending", statut_seance="planned",
-        )
-        fired, reason = await asyncio.to_thread(
-            fire_claude_routine,
-            f"SYNC_MUSCU_IMMEDIAT date={jour.isoformat()} nom=Musculation",
-        )
-        extra_sync = f"\n\n{_sync_status_line(fired, reason)}"
+        pushed_direct = False
+        direct_err = ""
+        if _coros_direct_enabled():
+            try:
+                res = await asyncio.to_thread(
+                    _schedule_custom_strength_direct, "Musculation", muscu_programme, jour.isoformat()
+                )
+                coros_id = (
+                    res.get("workout_id")
+                    or res.get("plan_program_id")
+                    or res.get("id_in_plan")
+                    or res.get("entity_id")
+                    or ""
+                )
+                await asyncio.to_thread(
+                    upsert_muscu_entry, jour.isoformat(),
+                    nom="Musculation", programme=muscu_programme,
+                    coros_workout_id=str(coros_id), statut_coros="done", statut_seance="planned",
+                )
+                await asyncio.to_thread(_log_suivi_coros_push_strength, jour.isoformat(), str(coros_id), "Musculation")
+                ex_summary = (
+                    "\n" + coros_api.format_exercises_summary(res["exercises"])
+                    if res.get("exercises") else ""
+                )
+                extra_sync = (
+                    f"{ex_summary}\n\n"
+                    f"⌚ **Créée et envoyée directement sur ton calendrier COROS !** "
+                    f"Ouvre l'app COROS pour synchroniser ta montre."
+                )
+                pushed_direct = True
+            except Exception as e:
+                print(f"⚠️ Envoi direct COROS muscu (repos) échoué : {e}")
+                direct_err = str(e)
+        if not pushed_direct:
+            await asyncio.to_thread(
+                upsert_muscu_entry, jour.isoformat(),
+                nom="Musculation", programme=muscu_programme,
+                statut_coros="pending", statut_seance="planned",
+            )
+            fired, reason = await asyncio.to_thread(
+                fire_claude_routine,
+                f"SYNC_MUSCU_IMMEDIAT date={jour.isoformat()} nom=Musculation",
+            )
+            warn = f"\n⚠️ _Envoi direct COROS indisponible : {direct_err}_" if direct_err else ""
+            extra_sync = f"{warn}\n\n{_sync_status_line(fired, reason)}"
         view_out = MuscuOnlyView()
     await interaction.edit_original_response(
         content=(f"{emoji} <@{DISCORD_USER_ID}> C'est noté dans le planning !\n\n"
@@ -1893,13 +2086,43 @@ async def cmd_seance(ctx, *, arg: str = ""):
 
 @bot.command(name="muscu", aliases=["renfo"])
 async def cmd_muscu(ctx, *, date_arg: str = ""):
-    """!muscu [date] → planifier / voir / valider sa séance de musculation pour un jour donné
-    (ex: !muscu, !muscu demain, !muscu dimanche, !muscu 06/12). Sans date, cible aujourd'hui
+    """!muscu [date|init] → planifier / voir / valider sa séance de musculation pour un jour donné
+    (ex: !muscu, !muscu demain, !muscu dimanche, !muscu 06/12, !muscu init). Sans date, cible aujourd'hui
     ou la prochaine journée marquée Musculation si aujourd'hui n'en a pas."""
     if salon_de(ctx) != "loys":
         return
     try: await ctx.message.delete()
     except: pass
+
+    if date_arg.strip().lower() in ("init", "modeles", "modèles", "templates"):
+        if _coros_direct_enabled():
+            try:
+                created = await asyncio.to_thread(coros_api.ensure_starter_templates)
+                lib = await asyncio.to_thread(coros_api.list_strength_library)
+                await asyncio.to_thread(_sync_biblio_coros_sheet, lib)
+                noms_lib = "\n".join(f"• **{w['nom']}**" for w in lib) or "_Aucun modèle_"
+                intro = (
+                    f"✅ **{len(created)} modèle(s) créé(s)** dans ta bibliothèque COROS !"
+                    if created else "✅ Tous tes modèles de base sont déjà présents dans COROS."
+                )
+                await ctx.channel.send(
+                    f"💪⌚ <@{DISCORD_USER_ID}> {intro}\n\n"
+                    f"**Bibliothèque muscu COROS ({len(lib)}) :**\n{noms_lib}\n\n"
+                    f"_Disponibles immédiatement en 1 clic via **💪 Prévoir ma muscu**._"
+                )
+            except Exception as e:
+                await ctx.channel.send(f"❌ Impossible d'initialiser la bibliothèque COROS : `{e}`")
+        else:
+            fired, reason = await asyncio.to_thread(
+                fire_claude_routine,
+                "SYNC_BIBLIO_MUSCU demandé via !muscu init (synchroniser queryWorkoutLibrary sportType=4 dans Biblio COROS)",
+            )
+            await ctx.channel.send(
+                f"💪 <@{DISCORD_USER_ID}> L'API directe COROS n'est pas encore activée "
+                f"(`COROS_EMAIL` + `COROS_PASSWORD` sur Railway).\n"
+                f"{_sync_status_line(fired, reason)}"
+            )
+        return
 
     rows, muscu_map = await asyncio.gather(
         asyncio.to_thread(get_rows),

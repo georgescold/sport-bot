@@ -1,0 +1,720 @@
+"""coros_strength_api.py - Client direct API COROS Training Hub pour la musculation.
+
+Permet à bot.py (Railway) de créer et planifier instantanément (~2 s) une séance de
+musculation personnalisée (exercices, séries, reps/durée, récup, poids) ou un modèle
+de la bibliothèque directement sur le calendrier COROS, SANS toucher la séance de
+course éventuellement prévue le même jour (multi-activité natif).
+
+Variables d'environnement requises pour l'envoi direct :
+  - COROS_EMAIL      : email du compte COROS
+  - COROS_PASSWORD   : mot de passe du compte COROS (hashé en MD5 comme le Training Hub)
+  - COROS_REGION     : 'eu' (défaut) ou 'us'
+"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import os
+import re
+import time
+import unicodedata
+from datetime import date
+
+import requests
+
+REGION_URLS = {
+    "eu": "https://teameuapi.coros.com",
+    "us": "https://teamapi.coros.com",
+}
+
+I18N_FR_URL = "https://static.coros.com/locale/coros-traininghub-v2/fr-FR.prod.js"
+I18N_EN_URL = "https://static.coros.com/locale/coros-traininghub-v2/en-US.prod.js"
+
+# Cache mémoire (process Railway always-on)
+_auth_cache: dict | None = None
+_catalog_cache: list[dict] | None = None
+_catalog_loaded_at: float = 0.0
+_i18n_cache: tuple[dict[str, str], dict[str, str]] | None = None
+_CATALOG_TTL = 24 * 3600
+
+
+def is_configured() -> bool:
+    """True si les identifiants COROS Training Hub sont présents dans l'environnement."""
+    return bool(os.environ.get("COROS_EMAIL", "").strip() and os.environ.get("COROS_PASSWORD", "").strip())
+
+
+def _norm(txt: str) -> str:
+    """Minuscules sans accents ni ponctuation superflue pour matching robuste."""
+    s = unicodedata.normalize("NFKD", (txt or "").lower())
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _base_url(region: str | None = None) -> str:
+    reg = (region or os.environ.get("COROS_REGION", "eu")).strip().lower()
+    return REGION_URLS.get(reg, REGION_URLS["eu"])
+
+
+def _check_coros_response(body: dict, ctx: str) -> None:
+    if not isinstance(body, dict):
+        raise ValueError(f"COROS {ctx}: réponse invalide")
+    if str(body.get("result")) != "0000":
+        raise ValueError(f"COROS {ctx}: {body.get('message') or body.get('result')}")
+
+
+def login(email: str | None = None, password: str | None = None, region: str | None = None) -> dict:
+    """Authentification COROS Training Hub (renvoie {accessToken, userId, region})."""
+    global _auth_cache
+    email = (email or os.environ.get("COROS_EMAIL", "")).strip()
+    password = (password or os.environ.get("COROS_PASSWORD", "")).strip()
+    reg = (region or os.environ.get("COROS_REGION", "eu")).strip().lower()
+    if not email or not password:
+        raise ValueError("COROS_EMAIL et COROS_PASSWORD requis")
+
+    pwd_md5 = hashlib.md5(password.encode("utf-8")).hexdigest()
+    resp = requests.post(
+        f"{_base_url(reg)}/account/login",
+        json={"account": email, "accountType": 2, "pwd": pwd_md5},
+        headers={"Content-Type": "application/json"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    body = resp.json()
+    _check_coros_response(body, "login")
+    data = body.get("data") or {}
+    auth = {
+        "accessToken": str(data["accessToken"]),
+        "userId": str(data["userId"]),
+        "region": reg,
+        "timestamp": time.time(),
+    }
+    _auth_cache = auth
+    return auth
+
+
+def get_auth(force_refresh: bool = False) -> dict:
+    global _auth_cache
+    if not force_refresh and _auth_cache and (time.time() - _auth_cache["timestamp"] < 6 * 3600):
+        return _auth_cache
+    return login()
+
+
+def _headers(auth: dict) -> dict:
+    return {
+        "Content-Type": "application/json",
+        "accesstoken": auth["accessToken"],
+        "yfheader": json.dumps({"userId": auth["userId"]}),
+    }
+
+
+def _request(method: str, path: str, *, params: dict | None = None, json_body=None, retry_auth: bool = True) -> dict:
+    auth = get_auth()
+    url = f"{_base_url(auth['region'])}{path}"
+    resp = requests.request(
+        method, url, params=params, json=json_body, headers=_headers(auth), timeout=20
+    )
+    if resp.status_code == 401 and retry_auth:
+        get_auth(force_refresh=True)
+        return _request(method, path, params=params, json_body=json_body, retry_auth=False)
+    resp.raise_for_status()
+    body = resp.json()
+    if str(body.get("result")) in ("1019", "1001") and retry_auth:
+        get_auth(force_refresh=True)
+        return _request(method, path, params=params, json_body=json_body, retry_auth=False)
+    _check_coros_response(body, path)
+    return body
+
+
+# ── CATALOGUE D'EXERCICES COROS (FR + EN) ─────────────────────────────────────
+
+def _fetch_i18n_maps() -> tuple[dict[str, str], dict[str, str]]:
+    global _i18n_cache
+    if _i18n_cache is not None:
+        return _i18n_cache
+
+    def _load(url: str, prefix: str) -> dict[str, str]:
+        try:
+            r = requests.get(url, timeout=15)
+            r.raise_for_status()
+            txt = re.sub(rf"^window\.{prefix}\s*=\s*", "", r.text.strip()).rstrip("; \n\r")
+            return json.loads(txt)
+        except Exception as e:
+            print(f"⚠️ COROS i18n ({prefix}) indisponible : {e}")
+            return {}
+
+    _i18n_cache = (_load(I18N_FR_URL, "fr_FR"), _load(I18N_EN_URL, "en_US"))
+    return _i18n_cache
+
+
+def load_strength_catalog(force: bool = False) -> list[dict]:
+    """Charge le catalogue officiel des exercices musculation COROS (sportType=4),
+    enrichi avec les noms français et anglais."""
+    global _catalog_cache, _catalog_loaded_at
+    if not force and _catalog_cache and (time.monotonic() - _catalog_loaded_at < _CATALOG_TTL):
+        return _catalog_cache
+
+    auth = get_auth()
+    body = _request("GET", "/training/exercise/query", params={"userId": auth["userId"], "sportType": 4})
+    raw = body.get("data") or []
+    fr_map, en_map = _fetch_i18n_maps()
+
+    enriched = []
+    for r in raw:
+        code = str(r.get("name") or "")
+        fr_name = (fr_map.get(code) or "").strip()
+        en_name = (en_map.get(code) or "").strip()
+        enriched.append({
+            **r,
+            "id": str(r.get("id") or ""),
+            "codeName": code,
+            "fr_name": fr_name or en_name or code,
+            "en_name": en_name or fr_name or code,
+            "_fr_norm": _norm(fr_name),
+            "_en_norm": _norm(en_name),
+        })
+    _catalog_cache = enriched
+    _catalog_loaded_at = time.monotonic()
+    return enriched
+
+
+# Synonymes français courants (ordre du plus spécifique au plus générique) → codeName COROS
+FR_SYNONYMS: list[tuple[tuple[str, ...], str]] = [
+    (("pompes diamant", "pompe diamant", "diamond push"), "T1261"),
+    (("pompes declinees", "pompe declinee", "pompes decline", "decline push"), "T1245"),
+    (("pompes inclinees", "pompe inclinee", "incline push"), "T1241"),
+    (("pompes genoux", "pompes sur les genoux"), "T1184"),
+    (("pompes", "pompe", "push up", "push ups"), "T1004"),
+    (("tractions australiennes", "traction australienne", "australienne", "australiennes", "inverted row", "rowing inverse"), "T1340"),
+    (("tractions", "traction", "pull up", "pull ups", "chin up"), "T1002"),
+    (("developpe couche", "developpes couche", "dc barre", "dc", "bench press"), "T1041"),
+    (("developpe militaire", "presse militaire", "militaire epaules", "military press", "overhead press"), "T1288"),
+    (("fentes sautees", "fente sautee", "jumping lunge"), "T1136"),
+    (("fentes", "fente", "lunge", "lunges"), "T1064"),
+    (("squat kettlebell", "squat kettle", "goblet squat", "squat goblet", "squat gobelet"), "T1301"),
+    (("front squat", "squat avant"), "T1282"),
+    (("squat barre", "back squat", "power squat"), "T1117"),
+    (("squat", "squats"), "T1061"),
+    (("souleve de terre roumain", "sdt roumain", "romanian deadlift", "rdl"), "T1287"),
+    (("souleve de terre une jambe", "sdt une jambe", "single leg deadlift"), "T1187"),
+    (("souleve de terre", "sdt", "deadlift", "deadlifts"), "T1067"),
+    (("hip thrust", "poussee des hanches", "poussee de hanches"), "T1289"),
+    (("pont fessier", "pont fessiers", "glute bridge", "pont hip"), "T1132"),
+    (("mollets assis", "mollet assis", "seated calf"), "T1313"),
+    (("mollets une jambe", "mollet une jambe", "single leg calf"), "T1275"),
+    (("mollets", "mollet", "extension mollet", "extensions mollets", "calf raise"), "T1070"),
+    (("gainage oblique", "gainage obliques", "gainage lateral", "planche laterale", "side plank", "obliques", "oblique"), "T1185"),
+    (("planche", "gainage", "plank", "planks"), "T1010"),
+    (("curl marteau", "marteau", "hammer curl"), "T1308"),
+    (("curl barre", "curl ez", "ez bar curl", "barbell curl"), "T1281"),
+    (("curl incline", "curl haltere", "curl halteres", "curl biceps", "curl", "biceps"), "T1021"),
+    (("tirage horizontal", "rowing barre", "barbell row", "tirage barre"), "T1054"),
+    (("rowing haltere", "tirage haltere", "dumbbell row", "rowing"), "T1055"),
+    (("dips banc", "bench dip"), "T1165"),
+    (("dips", "dip"), "T1051"),
+    (("crunch velo", "bicycle crunch"), "T1076"),
+    (("crunch", "crunchs", "crunches", "abdos", "abdo"), "T1149"),
+    (("sit up", "sit ups"), "T1006"),
+    (("releve de jambes", "releve de jambe", "releves de jambes", "leg raise", "leg raises"), "T1034"),
+    (("superman", "extension lombaires", "extensions lombaires", "lombaires", "back extension"), "T1057"),
+    (("bird dog", "chien oiseau"), "T1150"),
+    (("burpees", "burpee"), "T1007"),
+    (("mountain climber", "mountain climbers", "grimpeur", "grimpeurs"), "T1079"),
+]
+
+# Exercices de type durée par défaut (secondes) quand l'utilisateur ne précise pas d'unité
+_DURATION_CODES = {"T1010", "T1185", "T1229", "T1368"}
+# Exercices polyarticulaires lourds → repos par défaut plus long (150 s)
+_HEAVY_CODES = {"T1041", "T1002", "T1067", "T1117", "T1282", "T1287", "T1288", "T1054"}
+
+
+def resolve_exercise(query: str, catalog: list[dict]) -> dict | None:
+    """Trouve l'exercice COROS correspondant à un libellé français ou anglais."""
+    qn = _norm(query)
+    if not qn:
+        return None
+    by_code = {e["codeName"]: e for e in catalog if e.get("codeName")}
+
+    # 1) Correspondance directe via codeName (ex: "T1041")
+    if query.strip().upper() in by_code:
+        return by_code[query.strip().upper()]
+
+    # 2) Synonymes FR/EN curés (du plus spécifique au plus générique)
+    for keywords, code in FR_SYNONYMS:
+        for kw in keywords:
+            if re.search(rf"(?:^|\s){re.escape(kw)}(?:$|\s)", qn):
+                if code in by_code:
+                    return by_code[code]
+
+    # 3) Match exact FR ou EN dans le catalogue
+    for e in catalog:
+        if qn in (e["_fr_norm"], e["_en_norm"]):
+            return e
+
+    # 4) Sous-chaîne / score de similarité sur le catalogue complet (FR + EN)
+    best, best_score = None, 0.0
+    q_tokens = set(qn.split())
+    for e in catalog:
+        for cand in (e["_fr_norm"], e["_en_norm"]):
+            if not cand:
+                continue
+            if qn in cand or cand in qn:
+                score = 0.85 + 0.1 * (min(len(qn), len(cand)) / max(len(qn), len(cand)))
+            else:
+                c_tokens = set(cand.split())
+                overlap = len(q_tokens & c_tokens) / max(1, len(q_tokens | c_tokens))
+                seq = difflib.SequenceMatcher(None, qn, cand).ratio()
+                score = max(overlap, seq)
+            if score > best_score:
+                best_score, best = score, e
+
+    return best if best_score >= 0.58 else None
+
+
+# ── PARSEUR DE PROGRAMME TEXTE LIBRE (FORMAT DISCORD DE LOYS) ─────────────────
+
+def _parse_seconds(txt: str) -> int | None:
+    """Convertit '1\'30', '1min30', '3\'', '45s', '90sec', '2min' en secondes."""
+    s = (txt or "").strip().lower().replace("’", "'").replace("″", '"')
+    m = re.search(r"(\d+)\s*(?:min|mn|m|')\s*(\d{1,2})(?:\s*(?:sec|s|\"))?(?!\w)", s)
+    if m:
+        return int(m.group(1)) * 60 + int(m.group(2))
+    m = re.search(r"(\d+)\s*(?:(?:min|mn)\b|')", s)
+    if m:
+        return int(m.group(1)) * 60
+    m = re.search(r"(\d+)\s*(?:(?:sec|s)\b|\")", s)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+_DUR_TOKEN = r"(?:\d+\s*(?:min|mn|m|')\s*\d{1,2}(?!\w)|\d+\s*(?:(?:min|mn)\b|')|\d+\s*(?:(?:sec|s)\b|\"))"
+
+
+def _default_rest(code: str) -> int:
+    if code in _HEAVY_CODES:
+        return 150
+    if code in _DURATION_CODES:
+        return 45
+    return 60
+
+
+def parse_programme_text(programme: str, catalog: list[dict], fallback_nom: str = "") -> tuple[list[dict], list[str]]:
+    """Traduit un texte libre Discord (lignes ou virgules) en liste d'exercices COROS.
+    Retourne (exercises_spec, unmatched_lines)."""
+    text = (programme or "").strip()
+    if not text and fallback_nom:
+        text = fallback_nom
+
+    # Découpe en lignes ; si 1-2 lignes longues avec virgules, découpe aussi par virgule
+    raw_lines = [l.strip(" •-*·\t") for l in text.splitlines() if l.strip()]
+    chunks: list[str] = []
+    for line in raw_lines:
+        if len(raw_lines) <= 2 and "," in line and len(line) > 35:
+            chunks.extend(p.strip(" •-*·\t") for p in line.split(",") if p.strip())
+        else:
+            chunks.append(line)
+
+    exercises: list[dict] = []
+    unmatched: list[str] = []
+
+    rest_pattern = re.compile(
+        rf"(?:\(\s*(?:r[ée]cup(?:[ée]ration)?|repos|r)?\s*=?\s*([^)]+)\)"
+        rf"|(?:r[ée]cup(?:[ée]ration)?|repos|\br)\s*=?\s*({_DUR_TOKEN}))",
+        flags=re.IGNORECASE,
+    )
+    sd_pattern = re.compile(rf"(\d+)\s*[x×]\s*({_DUR_TOKEN})", flags=re.IGNORECASE)
+    sr_pattern = re.compile(r"(\d+)\s*[x×]\s*(\d+)(?:\s*-\s*(\d+))?(?:\s*reps?)?\b", flags=re.IGNORECASE)
+    dur_only_pattern = re.compile(rf"({_DUR_TOKEN})", flags=re.IGNORECASE)
+
+    for chunk in chunks:
+        low = _norm(chunk)
+        if not low:
+            continue
+        # Ignore les titres de section purement descriptifs (échauffement élastique, retour au calme, mobilité…)
+        if re.match(r"^(echauffement|retour au calme|mobilite|etirements|superset|finisher)\b", low) and not re.search(r"\d+\s*[x×]", chunk.lower()):
+            unmatched.append(chunk)
+            continue
+
+        work = chunk.replace("’", "'").replace("″", '"')
+
+        # 1) Extrait repos explicite : "(récup 3')", "(1'30)", "R=1'30", "R2'30", "repos 2min"
+        rest_sec = None
+        for m_rest in rest_pattern.finditer(work):
+            rest_raw = m_rest.group(1) or m_rest.group(2) or ""
+            # Ignore les parenthèses qui contiennent un schéma séries×reps (ex: "(3x10)")
+            if re.search(r"\d+\s*[x×]\s*\d+", rest_raw, flags=re.IGNORECASE):
+                continue
+            parsed_r = _parse_seconds(rest_raw)
+            if parsed_r is not None:
+                rest_sec = parsed_r
+                work = (work[:m_rest.start()] + " " + work[m_rest.end():]).strip()
+                break
+
+        # 2) Extrait poids éventuel : "@60kg", "60 kg", "12.5kg"
+        weight_kg = None
+        m_w = re.search(r"@?\s*(\d+(?:[.,]\d+)?)\s*kg\b", work, flags=re.IGNORECASE)
+        if m_w:
+            try:
+                weight_kg = float(m_w.group(1).replace(",", "."))
+                work = (work[:m_w.start()] + " " + work[m_w.end():]).strip()
+            except ValueError:
+                pass
+
+        # 3) Extrait séries × durée OU séries × reps OU durée seule OU "x15"
+        sets = None
+        target_type = None
+        target_value = None
+
+        # Pattern A : 3x1'30 / 3x1min30 / 3x45s / 3x1'
+        m_sd = sd_pattern.search(work)
+        if m_sd:
+            dur = _parse_seconds(m_sd.group(2))
+            if dur:
+                sets = int(m_sd.group(1))
+                target_type = 2
+                target_value = dur
+                work = (work[:m_sd.start()] + " " + work[m_sd.end():]).strip()
+
+        # Pattern B : 4x10 / 4x8-10 (reps)
+        if target_type is None:
+            m_sr = sr_pattern.search(work)
+            if m_sr:
+                sets = int(m_sr.group(1))
+                target_type = 3
+                target_value = int(m_sr.group(3) or m_sr.group(2))
+                work = (work[:m_sr.start()] + " " + work[m_sr.end():]).strip()
+
+        # Pattern C : x15 (3 séries par défaut)
+        if target_type is None:
+            m_xr = re.search(r"(?:^|\s)[x×]\s*(\d+)\b", work, flags=re.IGNORECASE)
+            if m_xr:
+                sets = 3
+                target_type = 3
+                target_value = int(m_xr.group(1))
+                work = (work[:m_xr.start()] + " " + work[m_xr.end():]).strip()
+
+        # Pattern D : durée seule (ex: "Gainage 1min30")
+        if target_type is None:
+            m_dur = dur_only_pattern.search(work)
+            if m_dur:
+                dur = _parse_seconds(m_dur.group(1))
+                if dur:
+                    sets = 3
+                    target_type = 2
+                    target_value = dur
+                    work = (work[:m_dur.start()] + " " + work[m_dur.end():]).strip()
+
+        # Nettoie les qualificatifs courants qui n'aident pas le matching catalogue
+        work_clean = re.sub(
+            r"\b(?:par\s+jambe|par\s+c[oô]t[ée]|chaque\s+c[oô]t[ée]|de\s+chaque\s+c[oô]t[ée]|au\s+poids\s+du\s+corps|pdc)\b",
+            " ",
+            work,
+            flags=re.IGNORECASE,
+        )
+        work_clean = re.sub(r"/\s*(?:jambe|c[oô]t[ée]|bras)\b", " ", work_clean, flags=re.IGNORECASE)
+
+        # Résolution de l'exercice dans le catalogue COROS
+        cat_entry = resolve_exercise(work_clean, catalog)
+        if not cat_entry:
+            unmatched.append(chunk)
+            continue
+
+        code = cat_entry["codeName"]
+        if sets is None:
+            sets = 3
+        if target_type is None:
+            if code in _DURATION_CODES:
+                target_type, target_value = 2, 60
+            else:
+                target_type, target_value = 3, 10
+        if rest_sec is None:
+            rest_sec = _default_rest(code)
+
+        exercises.append({
+            "origin_id": cat_entry["id"],
+            "name": code,
+            "display_name": cat_entry["fr_name"],
+            "overview": cat_entry.get("overview") or "sid_strength_training",
+            "sets": max(1, sets),
+            "target_type": target_type,      # 2=secondes, 3=reps
+            "target_value": max(1, target_value),
+            "rest_seconds": max(0, rest_sec),
+            "weight_kg": weight_kg,
+        })
+
+    return exercises, unmatched
+
+
+# ── CONSTRUCTION PAYLOAD & APPELS TRAINING HUB ────────────────────────────────
+
+def build_strength_program_payload(
+    name: str,
+    exercises: list[dict],
+    catalog: list[dict],
+    sets: int = 1,
+) -> dict:
+    """Construit le payload JSON d'un entraînement musculation COROS (sportType=4),
+    compatible /training/program/add ET /training/schedule/update (inline)."""
+    if not exercises:
+        raise ValueError("Un entraînement de musculation nécessite au moins 1 exercice")
+
+    by_id = {str(e["id"]): e for e in catalog}
+    sets = max(1, int(sets))
+    built = []
+    total_duration = 0
+
+    for idx, ex in enumerate(exercises, start=1):
+        ex_sets = max(1, int(ex.get("sets", 1)))
+        target_type = int(ex["target_type"])
+        target_value = int(ex["target_value"])
+        rest = int(ex.get("rest_seconds", 60))
+        rest_type, rest_value = (3, 0) if rest <= 0 else (1, rest)
+
+        w_kg = ex.get("weight_kg")
+        if w_kg is not None:
+            intensity_value: int | str = round(float(w_kg) * 1000)
+            intensity_custom = 0
+        else:
+            # Poids du corps (marqueur natif COROS)
+            intensity_value = ""
+            intensity_custom = 1
+
+        total_duration += ((target_value if target_type == 2 else target_value * 3) + rest) * ex_sets
+
+        cat = by_id.get(str(ex["origin_id"]), {})
+        built.append({
+            "animationId": cat.get("animationId", 0),
+            "exerciseKind": 0,
+            "exerciseType": 2,
+            "gradeSystem": 0,
+            "groupId": "0",
+            "hrType": 0,
+            "intensityCustom": intensity_custom,
+            "intensityDisplayUnit": "6",
+            "intensityMultiplier": 0,
+            "intensityPercent": 0,
+            "intensityPercentExtend": 0,
+            "intensityType": 1,
+            "intensityValue": intensity_value,
+            "intensityValueExtend": 0,
+            "isDefaultAdd": 0,
+            "isGroup": False,
+            "isIntensityPercent": False,
+            "muscle": cat.get("muscle") or [],
+            "muscleRelevance": cat.get("muscleRelevance") or [],
+            "name": ex.get("name") or cat.get("codeName") or "",
+            "onsightGradeOffset": 0,
+            "originId": str(ex["origin_id"]),
+            "overview": ex.get("overview") or cat.get("overview") or "sid_strength_training",
+            "part": cat.get("part") or [],
+            "equipment": cat.get("equipment") or [],
+            "packageTime": 0,
+            "restType": rest_type,
+            "restValue": rest_value,
+            "sets": ex_sets,
+            "sortNo": idx,
+            "sourceId": "0",
+            "sportType": 4,
+            "status": 1,
+            "subType": 0,
+            "targetDisplayUnit": 0,
+            "targetType": target_type,
+            "targetValue": target_value,
+        })
+
+    total_duration *= sets
+    return {
+        "duration": total_duration,
+        "exerciseNum": len(built),
+        "exercises": built,
+        "gradeSystemVersion": 0,
+        "hybridTotalSets": 0,
+        "name": name[:80],
+        "overview": "",
+        "poolLength": 0,
+        "poolLengthId": 0,
+        "poolLengthUnit": 0,
+        "referExercise": {"gradeSystem": 0, "hrType": 0, "intensityType": 0, "valueType": 1},
+        "sets": sets,
+        "sourceUrl": "",
+        "sportType": 4,
+        "subType": 65535,
+        "totalSets": sum(e["sets"] for e in built) * sets,
+        "trainingLoad": 0,
+        "type": 0,
+        "videoCoverUrl": "",
+        "videoUrl": "",
+    }
+
+
+def _fetch_schedule_day(happen_day: str) -> dict:
+    body = _request(
+        "GET", "/training/schedule/query",
+        params={"startDate": happen_day, "endDate": happen_day},
+    )
+    return body.get("data") or {}
+
+
+def _post_schedule_inline(program: dict, date_iso: str) -> dict:
+    """Planifie un entraînement inline à date_iso SANS JAMAIS toucher les autres
+    séances déjà planifiées ce jour-là (multi-activité safe : calcule maxIdInPlan + 1
+    et sortNoInSchedule = nb_seances_du_jour + 1)."""
+    happen_day = date.fromisoformat(date_iso).strftime("%Y%m%d")
+    pre_data = _fetch_schedule_day(happen_day)
+
+    try:
+        id_in_plan = int(pre_data.get("maxIdInPlan", 0)) + 1
+    except (TypeError, ValueError):
+        id_in_plan = 1
+
+    existing_same_day = [
+        e for e in (pre_data.get("entities") or [])
+        if str(e.get("happenDay", "")) == happen_day
+    ]
+    sort_no = max([int(e.get("sortNoInSchedule", 0) or 0) for e in existing_same_day], default=0) + 1
+
+    program_with_id = {**program, "idInPlan": id_in_plan}
+    payload = {
+        "entities": [{
+            "happenDay": happen_day,
+            "idInPlan": id_in_plan,
+            "sortNoInSchedule": sort_no,
+        }],
+        "programs": [program_with_id],
+        "versionObjects": [{"id": id_in_plan, "status": 1}],
+        "pbVersion": 2,
+    }
+    _request("POST", "/training/schedule/update", json_body=payload)
+
+    res = {
+        "happen_day": happen_day,
+        "id_in_plan": str(id_in_plan),
+        "plan_id": "",
+        "plan_program_id": "",
+        "entity_id": "",
+        "existing_same_day_count": len(existing_same_day),
+    }
+    try:
+        post_data = _fetch_schedule_day(happen_day)
+        for ent in (post_data.get("entities") or []):
+            if str(ent.get("idInPlan", "")) == str(id_in_plan):
+                res["plan_id"] = str(post_data.get("id", ""))
+                res["plan_program_id"] = str(ent.get("planProgramId", ""))
+                res["entity_id"] = str(ent.get("id", ""))
+                break
+    except Exception:
+        pass
+    return res
+
+
+def list_strength_library() -> list[dict]:
+    """Liste les modèles de musculation (sportType=4) dans la bibliothèque COROS."""
+    body = _request(
+        "POST", "/training/program/query",
+        json_body={"name": "", "supportRestExercise": 1, "startNo": 0, "limitSize": 50, "sportType": 4},
+    )
+    items = body.get("data") or []
+    return [
+        {"workout_id": str(w.get("id", "")), "nom": str(w.get("name", "")).strip(), "sport": "Strength", "_raw": w}
+        for w in items if w.get("id") and w.get("name")
+    ]
+
+
+def save_strength_workout_template(name: str, exercises: list[dict], catalog: list[dict] | None = None) -> str:
+    """Enregistre un modèle de musculation réutilisable dans la bibliothèque COROS."""
+    cat = catalog if catalog is not None else load_strength_catalog()
+    payload = build_strength_program_payload(name, exercises, cat)
+    body = _request("POST", "/training/program/add", json_body=payload)
+    data = body.get("data")
+    if isinstance(data, dict):
+        return str(data.get("id") or "")
+    return str(data or "")
+
+
+def schedule_library_workout(workout_id: str, date_iso: str) -> dict:
+    """Planifie un modèle existant de la bibliothèque COROS à `date_iso` (multi-activité safe)."""
+    lib = list_strength_library()
+    found = next((w["_raw"] for w in lib if w["workout_id"] == str(workout_id)), None)
+    if not found:
+        raise ValueError(f"Modèle COROS {workout_id} introuvable dans la bibliothèque")
+    return _post_schedule_inline(found, date_iso)
+
+
+def schedule_custom_strength_workout(name: str, programme_text: str, date_iso: str) -> dict:
+    """Parse un programme texte libre Discord, le traduit en exercices COROS, et le
+    planifie directement sur le calendrier COROS à `date_iso` (sans écraser la course)."""
+    catalog = load_strength_catalog()
+    exercises, unmatched = parse_programme_text(programme_text, catalog, fallback_nom=name)
+    if not exercises:
+        raise ValueError(
+            "Aucun exercice reconnu dans le programme (essaie ex: 'Gainage 3x1'30, DC 4x10, Tractions 3x8, Fentes 4x10')."
+        )
+    program = build_strength_program_payload(name or "Musculation", exercises, catalog)
+    sched = _post_schedule_inline(program, date_iso)
+    return {
+        **sched,
+        "name": name or "Musculation",
+        "exercises": exercises,
+        "unmatched": unmatched,
+    }
+
+
+def format_exercises_summary(exercises: list[dict]) -> str:
+    """Format compact lisible des exercices poussés sur la montre."""
+    lines = []
+    for ex in exercises:
+        if ex["target_type"] == 2:
+            sec = ex["target_value"]
+            target_s = f"{sec // 60}'{sec % 60:02d}" if sec >= 60 else f"{sec}s"
+        else:
+            target_s = f"{ex['target_value']} reps"
+        w = f" @ {ex['weight_kg']:g}kg" if ex.get("weight_kg") is not None else ""
+        r = f" (R={ex['rest_seconds']}s)" if ex.get("rest_seconds") else ""
+        lines.append(f"• {ex['display_name']} : **{ex['sets']} × {target_s}**{w}{r}")
+    return "\n".join(lines)
+
+
+# ── LES 4 MODÈLES DE BASE DE LOYS (EXTRACTION HISTORIQUE DONNÉES LOYS) ────────
+STARTER_TEMPLATES: list[tuple[str, str]] = [
+    (
+        "Full Body Coureur",
+        "Planche 3x1'30 (45s)\nGainage latéral 3x1'30 (30s)\nDéveloppé couché 3x10 (2'30)\n"
+        "Pompes 2x15 (60s)\nTractions 3x8 (2')\nFentes haltères 4x10 (1'30)\n"
+        "Mollets debout 4x15 (60s)\nCurl barre 2x10 (60s)\nCrunch 2x20 (45s)",
+    ),
+    (
+        "Renfo Jambes & Gainage",
+        "Planche 3x1'15 (45s)\nGainage latéral 3x1' (30s)\nFentes haltères 4x10 (1'30)\n"
+        "Squat kettlebell 3x10 (1'30)\nSoulevé de terre 2x10 (1'30)\nHip thrust 3x12 (60s)\n"
+        "Mollets debout 4x15 (60s)\nCrunch 2x15 (45s)\nRelevé de jambes 2x15 (45s)\nSuperman 2x15 (45s)",
+    ),
+    (
+        "Haut du Corps",
+        "Développé couché 4x10 (3')\nTractions 3x6 (2'30)\nTractions australiennes 2x10 (1'30)\n"
+        "Pompes 3x12 (1'30)\nCurl haltères 3x10 (60s)\nPompes diamant 2x10 (60s)\n"
+        "Planche 3x1' (45s)\nCrunch 2x20 (45s)\nSuperman 2x15 (45s)",
+    ),
+    (
+        "Express Renfo & Gainage (20 min)",
+        "Planche 3x1'15 (30s)\nGainage latéral 2x1' (30s)\nPompes 3x15 (60s)\n"
+        "Fentes haltères 3x10 (60s)\nMollets debout 3x15 (45s)\nCrunch 2x15 (30s)\nSuperman 2x15 (30s)",
+    ),
+]
+
+
+def ensure_starter_templates() -> list[dict]:
+    """Crée les 4 modèles de base dans la bibliothèque COROS s'ils n'y sont pas déjà."""
+    catalog = load_strength_catalog()
+    existing = list_strength_library()
+    existing_names = {_norm(w["nom"]) for w in existing}
+    created = []
+    for nom, prog in STARTER_TEMPLATES:
+        if _norm(nom) in existing_names:
+            continue
+        exs, _ = parse_programme_text(prog, catalog, fallback_nom=nom)
+        wid = save_strength_workout_template(nom, exs, catalog)
+        created.append({"workout_id": wid, "nom": nom, "exercises_count": len(exs)})
+    return created
