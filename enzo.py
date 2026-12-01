@@ -615,6 +615,17 @@ async def commande_claude(channel, auteur_id, demande):
         idx = find_row(rows, aujourdhui().isoformat())
         contexte = contexte_recent(rows, idx if idx is not None else len(rows) - 1)
         qui = "Loys (le coach)" if auteur_id == COACH_ID else "Enzo"
+        try:
+            import gemini_assistant
+            if gemini_assistant.est_configure():
+                async with channel.typing():
+                    reponse = await asyncio.to_thread(
+                        gemini_assistant.repondre_coach_enzo, qui, demande.strip(), contexte, aujourdhui()
+                    )
+                await channel.send(reponse[:1950])
+                return
+        except Exception as _ge:
+            print(f"⚠️ Enzo Gemini fallback : {_ge}")
         texte = (f"COACH ENZO. Demande libre de {qui} depuis le salon Discord d'Enzo :\n"
                  f"{demande.strip()}\n\nHISTORIQUE :\n{contexte}")
         await asyncio.to_thread(deposer_demande, texte)

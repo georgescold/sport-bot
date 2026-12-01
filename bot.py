@@ -49,6 +49,12 @@ except Exception as _e:                      # pragma: no cover
     coros_api = None
     print(f"⚠️ Module coros_strength_api indisponible : {_e}")
 
+try:
+    import gemini_assistant                  # traitement instantané !claude / !gemini (Gemini 3.8 Flash)
+except Exception as _e:                      # pragma: no cover
+    gemini_assistant = None
+    print(f"⚠️ Module gemini_assistant indisponible : {_e}")
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -2252,10 +2258,10 @@ def next_routine_run() -> datetime.datetime:
         hour=t.hour, minute=t.minute, second=0, microsecond=0).astimezone(PARIS)
 
 
-@bot.command(name="claude")
+@bot.command(name="claude", aliases=["gemini", "ia"])
 async def cmd_claude(ctx, *, request: str = ""):
-    """!claude <demande> → enregistre dans l'onglet Commandes pour traitement Cowork.
-    Dans le salon d'Enzo, la demande part dans SON onglet Commandes."""
+    """!claude / !gemini / !ia <demande> → traitement instantané via Gemini 3.8 Flash
+    (ou file Commandes en repli si GEMINI_API_KEY absente)."""
     salon = salon_de(ctx)
     if salon is None: return
     if salon == "enzo":
@@ -2264,11 +2270,48 @@ async def cmd_claude(ctx, *, request: str = ""):
     if not request:
         await ctx.reply(
             "Dis-moi ce que tu veux modifier ! 💬\n"
-            "Ex: `!claude j'ai oublié mes km du lundi 3 juin, c'était 8.5 km`\n"
-            "Ex: `!claude mon ressenti du 5 juin : FC moy 148, jambes lourdes`\n"
+            "Ex: `!ia j'ai oublié mes km du lundi 30 nov, c'était 8.5 km`\n"
+            "Ex: `!ia mon ressenti du 5 juin : FC moy 148, jambes lourdes`\n"
             "Ex: `!claude la séance du 10 juin était un footing 45min`"
         )
         return
+    if gemini_assistant and gemini_assistant.est_configure():
+        async with ctx.typing():
+            try:
+                rows = await asyncio.to_thread(get_rows)
+                today = aujourdhui()
+                plan = await asyncio.to_thread(gemini_assistant.planifier_modif_loys, request, rows, today)
+                km_col = km_jour_col(rows)
+                applied = []
+                for e in plan.get("edits", []):
+                    idx = find_row(rows, e["date"])
+                    if idx is None:
+                        applied.append(f"date {e['date']} introuvable")
+                        continue
+                    val = e["value"].replace(",", ".") if e["col"] == km_col else e["value"]
+                    await asyncio.to_thread(write_cell, idx, e["col"], val, parse=(e["col"] == km_col))
+                    applied.append(f"{chr(65 + e['col'])}@{e['date']}={val}")
+                ts = datetime.datetime.now(PARIS).strftime("%Y-%m-%d %H:%M")
+                try:
+                    await asyncio.to_thread(
+                        lambda: sheets_svc().spreadsheets().values().append(
+                            spreadsheetId=SPREADSHEET_ID,
+                            range=f"'{COMMANDS_SHEET}'!A:D",
+                            valueInputOption="RAW",
+                            insertDataOption="INSERT_ROWS",
+                            body={"values": [[ts, request, "done", "; ".join(applied) or "réponse seule"]]},
+                        ).execute()
+                    )
+                except Exception as _log_err:
+                    print(f"⚠️ Log Commandes ignoré : {_log_err}")
+                reply = plan.get("reply") or ("✅ Modifié : " + ", ".join(applied) if applied else "✅ Traité.")
+                if applied:
+                    reply = f"{reply}\n-# Modifié : `{', '.join(applied)}`"
+                await ctx.reply(reply[:1950])
+                return
+            except Exception as e:
+                await ctx.reply(f"❌ Erreur Gemini : {e}")
+                return
     try:
         ts  = datetime.datetime.now(PARIS).strftime("%Y-%m-%d %H:%M")
         svc = sheets_svc()

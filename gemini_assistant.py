@@ -1,0 +1,145 @@
+"""gemini_assistant.py - Traitement instantané de !claude / !gemini / !ia via Gemini 3.8 Flash.
+
+Remplace l'attente de la routine cloud Claude Code pour les demandes en langage
+naturel sur Discord : lit le contexte du Google Sheet, demande un plan JSON strict
+à `gemini-3.8-flash` (thinkingLevel=LOW, crédits Google AI Ultra via GEMINI_API_KEY),
+puis renvoie les éditions sécurisées et la réponse Discord.
+"""
+import datetime
+import json
+import os
+import requests
+
+MODELE = "gemini-3.8-flash"
+GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODELE}:generateContent"
+
+SCHEMA_LOYS = {
+    "type": "object",
+    "properties": {
+        "edits": {
+            "type": "array",
+            "description": "Liste des cellules à modifier (vide si c'est une simple question ou si rien à modifier).",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "Date exacte YYYY-MM-DD présente dans le tableau."},
+                    "col": {"type": "integer", "description": "Index 0-based de la colonne autorisée."},
+                    "value": {"type": "string", "description": "Valeur à écrire (pour les km : nombre avec un point ex: 8.5)."},
+                },
+                "required": ["date", "col", "value"],
+                "additionalProperties": False,
+            },
+        },
+        "reply": {
+            "type": "string",
+            "description": "Réponse courte, claire et encourageante en français (tutoiement) pour Discord.",
+        },
+    },
+    "required": ["edits", "reply"],
+    "additionalProperties": False,
+}
+
+
+def est_configure() -> bool:
+    return bool(os.environ.get("GEMINI_API_KEY", "").strip())
+
+
+def _appeler_gemini(system_text: str, user_text: str, schema: dict | None = None, max_tokens: int = 2048) -> str:
+    cle = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not cle:
+        raise RuntimeError("GEMINI_API_KEY absente")
+    gen_cfg = {
+        "maxOutputTokens": max_tokens,
+        "thinkingConfig": {"thinkingLevel": "LOW"},
+    }
+    if schema is not None:
+        gen_cfg["responseMimeType"] = "application/json"
+        gen_cfg["responseJsonSchema"] = schema
+    corps = {
+        "systemInstruction": {"parts": [{"text": system_text}]},
+        "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+        "generationConfig": gen_cfg,
+    }
+    resp = requests.post(
+        GEMINI_URL,
+        headers={"Content-Type": "application/json", "x-goog-api-key": cle},
+        json=corps,
+        timeout=35,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:200]}")
+    data = resp.json()
+    cand = (data.get("candidates") or [{}])[0]
+    parts = (cand.get("content") or {}).get("parts") or []
+    txt = "".join(p.get("text", "") for p in parts if not p.get("thought") and isinstance(p.get("text"), str)).strip()
+    if not txt:
+        raise RuntimeError(f"Réponse Gemini vide ({cand.get('finishReason')})")
+    return txt
+
+
+def colonnes_protegees(rows: list[list[str]]) -> set[int]:
+    protected = {0, 1, 8, 9, 10, 11}
+    for i, name in enumerate(rows[0] if rows else []):
+        n = (name or "").strip().lower()
+        if "notes" in n and "nico" in n:
+            protected.add(i)
+    return protected
+
+
+def planifier_modif_loys(request: str, rows: list[list[str]], today: datetime.date) -> dict:
+    """Produit {'edits': [...], 'reply': '...'} à partir de la demande libre de Loys."""
+    headers = rows[0] if rows else []
+    protected = colonnes_protegees(rows)
+    cols_desc = [
+        f"col {i} ({chr(65+i)}) = {h or '?'}" + (" [PROTÉGÉE - NE JAMAIS MODIFIER]" if i in protected else " [modifiable]")
+        for i, h in enumerate(headers)
+    ]
+
+    # Fenêtre -21j .. +21j autour d'aujourd'hui pour un contexte compact et exact
+    d_min = (today - datetime.timedelta(days=21)).isoformat()
+    d_max = (today + datetime.timedelta(days=21)).isoformat()
+    lignes_fenetre = []
+    for r in rows[1:]:
+        if not r or not r[0].strip():
+            continue
+        d_str = r[0].strip()
+        if d_min <= d_str <= d_max:
+            lignes_fenetre.append(" | ".join(f"{i}:{v}" for i, v in enumerate(r) if v.strip()))
+
+    system = (
+        "Tu es l'assistant sportif de Loys sur Discord (objectif running 10 km sub 38 + musculation). "
+        "Tu peux lire son Google Sheet 'Données Loys' et proposer des modifications précises en JSON.\n"
+        "RÈGLES STRICTES :\n"
+        "- Ne modifie JAMAIS une colonne marquée [PROTÉGÉE] (Date, Jour, agrégats Km_semaine/7j/mois/annuel, Notes Nico).\n"
+        "- Si Loys demande d'ajouter un ressenti alors qu'il y en a déjà un, concatène proprement l'ancien et le nouveau.\n"
+        "- Pour la colonne km_journee, utilise UNIQUEMENT un nombre avec un point décimal (ex: '8.5', jamais '8,5 km').\n"
+        "- Si la demande est une question sans modification à faire, renvoie `edits: []` et réponds directement dans `reply`.\n"
+        "- Si la date demandée est ambiguë ou absente du tableau, ne devine pas : renvoie `edits: []` et demande précision.\n"
+        "- Ton direct, concis, tutoiement, français."
+    )
+    user = (
+        f"Aujourd'hui : {today.isoformat()} ({today.strftime('%A')})\n\n"
+        f"COLONNES :\n" + "\n".join(cols_desc) + "\n\n"
+        f"EXTRAIT DU PLANNING ({d_min} au {d_max}) :\n" + ("\n".join(lignes_fenetre) or "(aucune ligne)") + "\n\n"
+        f"DEMANDE DE LOYS :\n{request}"
+    )
+    raw = _appeler_gemini(system, user, schema=SCHEMA_LOYS, max_tokens=2048)
+    plan = json.loads(raw)
+    # Double filet sécurité sur les colonnes protégées
+    clean_edits = []
+    for e in plan.get("edits") or []:
+        col = int(e["col"])
+        if col not in protected:
+            clean_edits.append({"date": str(e["date"]).strip(), "col": col, "value": str(e["value"]).strip()})
+    return {"edits": clean_edits, "reply": str(plan.get("reply") or "").strip()}
+
+
+def repondre_coach_enzo(qui: str, demande: str, contexte_recent: str, today: datetime.date) -> str:
+    """Répond immédiatement à une question/demande dans le salon d'Enzo via Gemini 3.8 Flash."""
+    system = (
+        "Tu es l'assistant coach musculation d'Enzo (supervisé par son coach Loys) sur Discord. "
+        "Réponds en français, tutoiement, clair, concis (3 à 6 phrases max), actionnable et bienveillant. "
+        "Ne promets pas d'avoir modifié son Google Sheet : tu conseilles uniquement."
+    )
+    user = f"Aujourd'hui : {today.isoformat()}\nAuteur : {qui}\nDemande : {demande}\n\nHistorique récent d'Enzo :\n{contexte_recent}"
+    return _appeler_gemini(system, user, schema=None, max_tokens=1536)
