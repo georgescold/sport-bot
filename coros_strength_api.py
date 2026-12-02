@@ -718,3 +718,301 @@ def ensure_starter_templates() -> list[dict]:
         wid = save_strength_workout_template(nom, exs, catalog)
         created.append({"workout_id": wid, "nom": nom, "exercises_count": len(exs)})
     return created
+
+
+# ── LECTURE DIRECTE DES ACTIVITÉS COROS (SYNCHRO INSTANTANÉE DISCORD) ─────────
+
+RUNNING_SPORT_TYPES = {100, 101, 102, 103}
+STRENGTH_SPORT_TYPES = {400, 401, 402, 9901, 9902}
+
+
+def _to_float(val, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_int(val, default: int = 0) -> int:
+    try:
+        if val is None or val == "":
+            return default
+        return int(round(float(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_distance_m(raw_dist: float, duration_sec: float) -> float:
+    """Normalise une distance COROS en mètres (l'API renvoie parfois des cm
+    dans les laps/détails et des m dans la liste ; > 20 m/s = impossible en course)."""
+    if raw_dist <= 0:
+        return 0.0
+    if duration_sec > 0 and (raw_dist / duration_sec) > 20.0:
+        return raw_dist / 100.0
+    if duration_sec <= 0 and raw_dist >= 100000:
+        return raw_dist / 100.0
+    return raw_dist
+
+
+def _fmt_duration(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    if s >= 3600:
+        h, rem = divmod(s, 3600)
+        m, ss = divmod(rem, 60)
+        return f"{h}h{m:02d}'{ss:02d}"
+    if s >= 60:
+        m, ss = divmod(s, 60)
+        return f"{m}'{ss:02d}"
+    return f"{s}''"
+
+
+def _fmt_pace(sec_per_km: float) -> str:
+    if not sec_per_km or sec_per_km < 90 or sec_per_km > 1800:
+        return ""
+    s = int(round(sec_per_km))
+    m, ss = divmod(s, 60)
+    return f"{m}'{ss:02d}/km"
+
+
+def _date_int_to_iso(raw_date) -> str:
+    s = re.sub(r"\D", "", str(raw_date or ""))
+    if len(s) == 8:
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return ""
+
+
+def list_activities(start_iso: str, end_iso: str | None = None) -> list[dict]:
+    """Récupère la liste des activités COROS enregistrées entre start_iso et end_iso (inclus)."""
+    end_iso = end_iso or start_iso
+    start_day = date.fromisoformat(start_iso).strftime("%Y%m%d")
+    end_day = date.fromisoformat(end_iso).strftime("%Y%m%d")
+    body = _request(
+        "GET",
+        "/activity/query",
+        params={
+            "size": 30,
+            "pageNumber": 1,
+            "startDay": start_day,
+            "endDay": end_day,
+            "modeList": "",
+        },
+    )
+    data = body.get("data") or {}
+    raw_list = data.get("dataList") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    activities = []
+    for item in raw_list or []:
+        cid = str(item.get("labelId") or item.get("id") or "").strip()
+        if not cid:
+            continue
+        sport_type = _to_int(item.get("sportType"), 0)
+        d_iso = _date_int_to_iso(item.get("date"))
+        dur_sec = _to_float(item.get("workoutTime")) or _to_float(item.get("totalTime"))
+        dist_m = _normalize_distance_m(_to_float(item.get("distance")), dur_sec)
+        km = round(dist_m / 1000.0, 2) if dist_m > 0 else 0.0
+        avg_pace = (dur_sec / (dist_m / 1000.0)) if dist_m >= 50 and dur_sec > 0 else 0.0
+        if not avg_pace:
+            cand_p = _to_float(item.get("avgSpeed"))
+            if 120 <= cand_p <= 1500:
+                avg_pace = cand_p
+        elev = _to_float(item.get("ascent")) or _to_float(item.get("elevGain")) or _to_float(item.get("totalElevationGain"))
+        activities.append({
+            "coros_id": cid,
+            "date": d_iso,
+            "sport_type": sport_type,
+            "is_running": sport_type in RUNNING_SPORT_TYPES,
+            "is_strength": sport_type in STRENGTH_SPORT_TYPES,
+            "name": str(item.get("name") or "").strip(),
+            "duration_sec": dur_sec,
+            "distance_m": dist_m,
+            "km": km,
+            "avg_pace_sec": avg_pace,
+            "avg_hr": _to_int(item.get("avgHr")),
+            "max_hr": _to_int(item.get("maxHr")),
+            "training_load": _to_int(item.get("trainingLoad")),
+            "elev_gain": round(elev) if elev > 0 else 0,
+        })
+    return activities
+
+
+def get_activity_detail(label_id: str, sport_type: int) -> dict:
+    """Récupère les métriques détaillées + laps d'une activité COROS (best-effort)."""
+    params = {
+        "labelId": str(label_id),
+        "sportType": int(sport_type),
+        "screenW": 1440,
+        "screenH": 900,
+    }
+    try:
+        body = _request("POST", "/activity/detail/query", params=params)
+    except Exception:
+        body = _request("GET", "/activity/detail/query", params=params)
+    data = body.get("data") or {}
+    if not isinstance(data, dict):
+        return {"summary": {}, "laps": [], "lap_group_type": None}
+
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    raw_groups = data.get("lapList") or data.get("lapGroups") or []
+    chosen_group = None
+    if isinstance(raw_groups, list):
+        # Priorité : laps manuels / structurés (type 2), sinon auto-laps 1 km (type 10), sinon autre non-global
+        for wanted_type in (2, 10):
+            for grp in raw_groups:
+                if isinstance(grp, dict) and _to_int(grp.get("type"), -99) == wanted_type:
+                    items = grp.get("lapItemList") or grp.get("laps") or []
+                    if items:
+                        chosen_group = grp
+                        break
+            if chosen_group:
+                break
+        if chosen_group is None:
+            for grp in raw_groups:
+                if isinstance(grp, dict) and _to_int(grp.get("type"), -1) != -1:
+                    items = grp.get("lapItemList") or grp.get("laps") or []
+                    if items:
+                        chosen_group = grp
+                        break
+
+    raw_laps = (chosen_group.get("lapItemList") or chosen_group.get("laps") or []) if chosen_group else []
+    grp_type = _to_int(chosen_group.get("type"), 0) if chosen_group else None
+
+    # Normalisation temps et distance sur l'ensemble du groupe de laps
+    # (évite toute erreur sur une récup passive quasi immobile de quelques mètres)
+    sum_dur = _to_float(summary.get("workoutTime")) or _to_float(summary.get("totalTime"))
+    raw_times = [_to_float(l.get("time") or l.get("duration") or l.get("totalTime")) for l in raw_laps if isinstance(l, dict)]
+    time_div = 100.0 if (sum_dur > 0 and raw_times and sum(raw_times) > sum_dur * 15) else 1.0
+    total_lap_time = sum(raw_times) / time_div if raw_times else 0.0
+    raw_dists = [_to_float(l.get("distance")) for l in raw_laps if isinstance(l, dict)]
+    total_raw_dist = sum(raw_dists)
+    dist_div = 100.0 if (
+        (total_lap_time > 0 and (total_raw_dist / total_lap_time) > 20.0)
+        or (total_lap_time <= 0 and total_raw_dist >= 100000)
+    ) else 1.0
+
+    laps = []
+    for idx, l in enumerate(raw_laps, start=1):
+        if not isinstance(l, dict):
+            continue
+        t_sec = (_to_float(l.get("time") or l.get("duration") or l.get("totalTime"))) / time_div
+        d_m = _to_float(l.get("distance")) / dist_div
+        if t_sec <= 0 and d_m <= 0:
+            continue
+        pace = _to_float(l.get("avgPace"))
+        if pace <= 0 or pace > 1800:
+            pace = (t_sec / (d_m / 1000.0)) if d_m >= 20 and t_sec > 0 else 0.0
+        laps.append({
+            "index": _to_int(l.get("lapIndex"), idx),
+            "distance_m": round(d_m, 1),
+            "time_sec": round(t_sec, 1),
+            "avg_pace_sec": round(pace, 1) if pace else 0.0,
+            "avg_hr": _to_int(l.get("avgHr")),
+            "max_hr": _to_int(l.get("maxHr")),
+        })
+
+    return {
+        "summary": {
+            "duration_sec": sum_dur,
+            "distance_m": _normalize_distance_m(_to_float(summary.get("distance")), sum_dur) if summary.get("distance") else 0.0,
+            "avg_hr": _to_int(summary.get("avgHr")),
+            "max_hr": _to_int(summary.get("maxHr")),
+            "training_load": _to_int(summary.get("trainingLoad")),
+            "elev_gain": round(_to_float(summary.get("elevGain") or summary.get("ascent") or summary.get("totalElevationGain"))),
+        },
+        "laps": laps,
+        "lap_group_type": grp_type,
+    }
+
+
+def merge_activity_with_detail(activity: dict, detail: dict | None) -> dict:
+    """Fusionne les champs de /activity/query avec ceux plus précis de /activity/detail/query."""
+    merged = dict(activity)
+    if not detail:
+        merged["laps"] = []
+        merged["lap_group_type"] = None
+        return merged
+    s = detail.get("summary") or {}
+    if not merged.get("training_load") and s.get("training_load"):
+        merged["training_load"] = s["training_load"]
+    if not merged.get("avg_hr") and s.get("avg_hr"):
+        merged["avg_hr"] = s["avg_hr"]
+    if not merged.get("max_hr") and s.get("max_hr"):
+        merged["max_hr"] = s["max_hr"]
+    if not merged.get("elev_gain") and s.get("elev_gain"):
+        merged["elev_gain"] = s["elev_gain"]
+    if not merged.get("distance_m") and s.get("distance_m"):
+        merged["distance_m"] = s["distance_m"]
+        merged["km"] = round(s["distance_m"] / 1000.0, 2)
+    merged["laps"] = detail.get("laps") or []
+    merged["lap_group_type"] = detail.get("lap_group_type")
+    return merged
+
+
+def format_running_activity_fallback(activity: dict) -> tuple[str, str]:
+    """Formate proprement une sortie course (summary Sheet, discord_preview) sans LLM."""
+    nom = (activity.get("name") or "Course").strip()
+    dur = _fmt_duration(activity.get("duration_sec", 0))
+    km = activity.get("km", 0)
+    km_s = f"{km:.2f}".rstrip("0").rstrip(".") if km else "0"
+    pace = _fmt_pace(activity.get("avg_pace_sec", 0))
+    avg_hr = activity.get("avg_hr", 0)
+    max_hr = activity.get("max_hr", 0)
+    elev = activity.get("elev_gain", 0)
+
+    meta = []
+    if pace:
+        meta.append(pace)
+    if avg_hr:
+        hr_s = f"FC moy {avg_hr} bpm" + (f" (max {max_hr})" if max_hr and max_hr > avg_hr else "")
+        meta.append(hr_s)
+    if elev and elev >= 10:
+        meta.append(f"D+ {elev} m")
+    meta_str = " · ".join(meta)
+
+    header = f"⌚ COROS — {nom} {dur} : {km_s} km" + (f" ({meta_str})" if meta_str else "")
+    preview_header = f"{nom} · {dur}" + (f" · {meta_str}" if meta_str else "")
+
+    laps = activity.get("laps") or []
+    is_auto_km = (activity.get("lap_group_type") == 10) or (
+        len(laps) >= 2 and all(850 <= l["distance_m"] <= 1150 for l in laps[:-1])
+    )
+
+    lap_lines = []
+    if len(laps) > 1:
+        for i, lap in enumerate(laps[:22], start=1):
+            lp = _fmt_pace(lap.get("avg_pace_sec", 0))
+            lhr = f" · FC {lap['avg_hr']}" if lap.get("avg_hr") else ""
+            if is_auto_km:
+                d_km = lap["distance_m"] / 1000.0
+                if i == len(laps) and d_km < 0.95:
+                    tag = f"km {i} ({d_km:.2f} km)"
+                else:
+                    tag = f"km {i}"
+                lap_lines.append(f"{tag} : {lp or _fmt_duration(lap['time_sec'])}{lhr}")
+            else:
+                d_m = lap["distance_m"]
+                d_txt = f"{d_m/1000:.2f} km" if d_m >= 1000 else f"{int(round(d_m))} m"
+                t_txt = _fmt_duration(lap["time_sec"])
+                lap_lines.append(f"Lap {i} ({d_txt} · {t_txt}) : {lp or '-'}{lhr}")
+
+    summary = header + ("\n" + "\n".join(lap_lines) if lap_lines else "")
+    preview_laps = lap_lines[:8]
+    if len(lap_lines) > 8:
+        preview_laps.append(f"… (+{len(lap_lines) - 8} laps dans le tableur)")
+    discord_preview = preview_header + ("\n" + "\n".join(preview_laps) if preview_laps else "")
+    return summary, discord_preview
+
+
+def format_strength_activity(activity: dict) -> tuple[str, str]:
+    """Formate proprement une séance de musculation COROS (summary Sheet, discord_preview)."""
+    nom = (activity.get("name") or "Musculation").strip()
+    dur = _fmt_duration(activity.get("duration_sec", 0))
+    avg_hr = activity.get("avg_hr", 0)
+    max_hr = activity.get("max_hr", 0)
+    parts = [dur]
+    if avg_hr:
+        parts.append(f"FC moy {avg_hr} bpm" + (f" (max {max_hr})" if max_hr and max_hr > avg_hr else ""))
+    detail_s = " · ".join(p for p in parts if p)
+    summary = f"💪 COROS Muscu — {nom} : {detail_s}" if detail_s else f"💪 COROS Muscu — {nom}"
+    preview = f"{nom} · {detail_s}" if detail_s else nom
+    return summary, preview

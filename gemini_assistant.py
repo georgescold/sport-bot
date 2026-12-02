@@ -143,3 +143,52 @@ def repondre_coach_enzo(qui: str, demande: str, contexte_recent: str, today: dat
     )
     user = f"Aujourd'hui : {today.isoformat()}\nAuteur : {qui}\nDemande : {demande}\n\nHistorique récent d'Enzo :\n{contexte_recent}"
     return _appeler_gemini(system, user, schema=None, max_tokens=1536)
+
+
+SCHEMA_FORMAT_COROS = {
+    "type": "object",
+    "properties": {
+        "summary": {
+            "type": "string",
+            "description": "Résumé complet formaté pour la colonne Ressentis du Google Sheet, commençant par '⌚ COROS — '.",
+        },
+        "discord_preview": {
+            "type": "string",
+            "description": "Aperçu compact (2 à 8 lignes max) lisible sur téléphone pour le message Discord.",
+        },
+    },
+    "required": ["summary", "discord_preview"],
+    "additionalProperties": False,
+}
+
+
+def formater_seance_coros(seance_prevue: str, activity: dict) -> dict | None:
+    """Croise une activité COROS (et ses laps) avec la séance prévue par Nico pour
+    produire un résumé lisible (Sheet + aperçu Discord) via Gemini 3.8 Flash."""
+    if not est_configure():
+        return None
+    system = (
+        "Tu formates les données brutes d'une sortie running COROS pour le tableau d'entraînement "
+        "de Loys (lu par son coach Nico).\n"
+        "RÈGLES STRICTES :\n"
+        "- Ne JAMAIS inventer de chiffre, d'allure, de FC ou d'intervalle absent des laps fournis.\n"
+        "- Si c'est un footing simple ou uniquement des auto-laps au km : donne le résumé global "
+        "+ les splits au km (allure · FC).\n"
+        "- Si c'est une séance structurée (fractionné, seuil, côtes, pyramide, blocs) et que les laps "
+        "correspondent aux étapes : regroupe proprement (Échauffement, Gammes/lignes droites, Bloc(s) avec "
+        "chaque répétition numérotée : distance/temps, allure, FC, puis Récup).\n"
+        "- `summary` commence toujours par `⌚ COROS — ` et n'inclut PAS la charge (elle est ajoutée ensuite).\n"
+        "- `discord_preview` est compact (2 à 7 lignes max, sans le préfixe `⌚ COROS — `).\n"
+        "- Format d'allure français : `4'35/km`, durées `21'23` ou `1h03'10`."
+    )
+    user = (
+        f"SÉANCE PRÉVUE PAR LE COACH NICO :\n{seance_prevue or '(non précisée)'}\n\n"
+        f"DONNÉES BRUTES COROS (JSON) :\n{json.dumps(activity, ensure_ascii=False)}"
+    )
+    raw = _appeler_gemini(system, user, schema=SCHEMA_FORMAT_COROS, max_tokens=1536)
+    data = json.loads(raw)
+    summary = str(data.get("summary") or "").strip()
+    preview = str(data.get("discord_preview") or "").strip()
+    if not summary:
+        return None
+    return {"summary": summary, "discord_preview": preview or summary}

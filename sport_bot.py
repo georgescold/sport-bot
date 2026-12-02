@@ -392,13 +392,17 @@ def mark_command_done(sheet_row: int, reponse: str):
     ).execute()
 
 
-def format_sheet_context(rows) -> str:
+def format_sheet_context(rows, center_date: date = None, window_days: int = 30) -> str:
     lines = []
     kmc = km_jour_col(rows)
+    d_min = (center_date - timedelta(days=window_days)).isoformat() if center_date else None
+    d_max = (center_date + timedelta(days=window_days)).isoformat() if center_date else None
     for row in rows[1:]:
         if not row or not row[0].strip():
             continue
         date_s = row[0].strip() if len(row) > 0 else ""
+        if d_min and d_max and not (d_min <= date_s <= d_max):
+            continue
         jour   = row[1].strip() if len(row) > 1 else ""
         seance = row[2].strip() if len(row) > 2 else ""
         typ    = row[COL_TYPE].strip() if len(row) > COL_TYPE else ""
@@ -408,7 +412,7 @@ def format_sheet_context(rows) -> str:
             f"{date_s} | {jour} | Séance: {seance or '-'} | "
             f"Type: {typ or '-'} | Ressentis: {ress or '-'} | Km: {km or '-'}"
         )
-    return "\n".join(lines[-60:])
+    return "\n".join(lines if (d_min and d_max) else lines[-60:])
 
 
 # ──────────────────────────────────────────────
@@ -416,11 +420,33 @@ def format_sheet_context(rows) -> str:
 # ──────────────────────────────────────────────
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--reminder",     action="store_true")
+    parser.add_argument("--reminder",         action="store_true")
+    parser.add_argument("--pending-commands", action="store_true")
+    parser.add_argument("--send-message",     type=str, default="", help="Chemin d'un fichier texte UTF-8 à envoyer sur Discord")
     args = parser.parse_args()
 
     if args.reminder:
         run_reminder()
+    elif args.pending_commands:
+        import json
+        from zoneinfo import ZoneInfo
+        ensure_commands_sheet()
+        pend = get_pending_commands()
+        rows = get_all_rows()
+        today_d = datetime.now(ZoneInfo("Europe/Paris")).date()
+        print(json.dumps({
+            "today": today_d.isoformat(),
+            "pending": [{"command_row": r, "ts": t, "demande": d} for (r, t, d) in pend],
+            "context": format_sheet_context(rows, center_date=today_d, window_days=30),
+        }, ensure_ascii=False, indent=2))
+    elif args.send_message:
+        with open(args.send_message, "r", encoding="utf-8") as _fh:
+            msg_txt = _fh.read().strip()
+        if not msg_txt:
+            print("❌ Fichier message vide.")
+            sys.exit(1)
+        sent = send_message(msg_txt)
+        print(f"✅ Message Discord envoyé (ID: {sent.get('id')})")
     else:
-        print("Usage: sport_bot.py --reminder")
+        print("Usage: sport_bot.py [--reminder | --pending-commands | --send-message <fichier>]")
         sys.exit(1)

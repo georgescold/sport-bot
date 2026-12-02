@@ -451,6 +451,11 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
         "strength_days_to_import": strength_days_to_import,
         "imported_strength_ids": sorted(imported_strength_ids),
         "workouts_to_push": workouts_to_push,
+        "coros_push_rules": [
+            "INTERDICTION ABSOLUE d'enchaîner des répétitions sans repos dans un intervalGroup (repeats > 1) : si le coach ne précise pas de repos (ex: 5x100m accélérations, lignes droites, côtes), TOUJOURS ajouter une étape de récupération manuelle ouverte appui bouton Lap (sectionType=3, targetType=4, sans targetValue ni cible d'allure) dans sets.",
+            "Idem entre deux blocs si aucune récup n'est indiquée : insérer une récup manuelle (sectionType=3, targetType=4).",
+            "Gammes et retour au calme sans chiffre -> étape ouverte appui bouton Lap (targetType=4).",
+        ],
         "strength_to_push": strength_to_push,
         "strength_library": strength_library,
         "needs_strength_library_sync": needs_lib_sync,
@@ -1010,24 +1015,31 @@ def main():
     parser.add_argument("--sync-library", action="store_true")
     parser.add_argument("--record-load", action="store_true")
     parser.add_argument("--update-fitness", action="store_true")
+    parser.add_argument("--file", type=str, default="", help="Chemin d'un fichier JSON d'entrée (sinon stdin)")
     args = parser.parse_args()
+
+    def _load_plan():
+        if args.file:
+            with open(args.file, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        return json.load(sys.stdin)
 
     if args.status:
         out = cmd_status(days_back=args.days_back, days_ahead=args.days_ahead)
     elif args.apply_import:
-        out = cmd_apply_import(json.load(sys.stdin))
+        out = cmd_apply_import(_load_plan())
     elif args.apply_strength_import:
-        out = cmd_apply_strength_import(json.load(sys.stdin))
+        out = cmd_apply_strength_import(_load_plan())
     elif args.mark_pushed:
-        out = cmd_mark_pushed(json.load(sys.stdin))
+        out = cmd_mark_pushed(_load_plan())
     elif args.mark_strength_pushed:
-        out = cmd_mark_strength_pushed(json.load(sys.stdin))
+        out = cmd_mark_strength_pushed(_load_plan())
     elif args.sync_library:
-        out = cmd_sync_library(json.load(sys.stdin))
+        out = cmd_sync_library(_load_plan())
     elif args.record_load:
-        out = cmd_record_load(json.load(sys.stdin))
+        out = cmd_record_load(_load_plan())
     elif args.update_fitness:
-        out = cmd_update_fitness(json.load(sys.stdin))
+        out = cmd_update_fitness(_load_plan())
     else:
         parser.print_help()
         sys.exit(1)

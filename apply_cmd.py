@@ -8,7 +8,11 @@ Format du plan :
 import sys, json
 import sport_bot as sb
 
-plan = json.load(sys.stdin)
+if len(sys.argv) > 1 and sys.argv[1] != "-":
+    with open(sys.argv[1], "r", encoding="utf-8") as _fh:
+        plan = json.load(_fh)
+else:
+    plan = json.load(sys.stdin)
 svc, rows, applied = sb.get_sheets_service(), sb.get_all_rows(), []
 
 # Colonnes protégées en écriture : date(0/A), jour(1/B), les agrégats I/J/K/L
