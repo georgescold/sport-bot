@@ -392,6 +392,59 @@ def _ressentis_course_present(ressentis: str) -> bool:
     return False
 
 
+def _is_coros_running_block(b: str) -> bool:
+    """True si le paragraphe provient d'un import automatique COROS course."""
+    return b.startswith("⌚") or bool(re.match(r"^(?:⏱️?\s*)?coros\s*[—–\-:]", b, re.IGNORECASE))
+
+
+def _is_coros_strength_block(b: str) -> bool:
+    """True si le paragraphe provient d'un import automatique COROS musculation."""
+    return b.startswith(("💪 COROS", "⌚")) or bool(
+        re.match(r"^(?:💪\s*)?(?:⌚\s*|⏱️?\s*)?coros(?:\s+muscu)?\s*[—–\-:]", b, re.IGNORECASE)
+    )
+
+
+def _extract_user_running_ressentis(cell_text: str, *, before_import: bool = False) -> str:
+    """Extrait les ressentis course saisis par Loys en col F, en ignorant les blocs
+    auto-importés COROS (« ⌚ COROS — ... ») et les blocs musculation (« 💪 ... »).
+    Si before_import=True et qu'un bloc COROS course existe déjà ce jour-là (double
+    sortie), renvoie '' afin de laisser Loys commenter la 2e sortie."""
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", (cell_text or "").strip()) if b.strip()]
+    if before_import and any(_is_coros_running_block(b) for b in blocks):
+        return ""
+    user_blocks = []
+    for b in blocks:
+        if b.startswith("💪") or _is_coros_running_block(b):
+            continue
+        cleaned = re.sub(r"^ressentis\s*:\s*", "", b, flags=re.IGNORECASE).strip()
+        if cleaned:
+            user_blocks.append(cleaned)
+    return "\n\n".join(user_blocks)
+
+
+def _extract_user_strength_ressentis(cell_text: str, *, before_import: bool = False) -> str:
+    """Extrait les ressentis muscu saisis par Loys dans l'onglet « Musculation » col G,
+    en ignorant les blocs auto-importés COROS (« 💪 COROS Muscu — ... »)."""
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", (cell_text or "").strip()) if b.strip()]
+    if before_import and any(_is_coros_strength_block(b) for b in blocks):
+        return ""
+    user_blocks = []
+    for b in blocks:
+        if _is_coros_strength_block(b):
+            continue
+        cleaned = re.sub(r"^ressentis(?:\s+muscu)?\s*:\s*", "", b, flags=re.IGNORECASE).strip()
+        if cleaned:
+            user_blocks.append(cleaned)
+    return "\n\n".join(user_blocks)
+
+
+def _format_ressentis_quote(ressentis: str, max_chars: int = 400) -> str:
+    txt = (ressentis or "").strip()
+    if len(txt) > max_chars:
+        txt = txt[:max_chars - 1].rstrip() + "…"
+    return "\n".join(f"> {l}" for l in txt.splitlines() if l.strip())
+
+
 def _format_bloc_muscu(muscu_entry: dict | None, show_hint: bool = True) -> list[str]:
     """Lignes Discord citées pour la partie musculation (séparée de la course)."""
     if not muscu_entry:
@@ -757,39 +810,54 @@ def _log_suivi_coros_import(date_iso: str, direction: str, coros_id: str,
 
 
 def _format_coros_running_discord_msg(jour: date, preview: str, km_str: str,
-                                      training_load=None) -> str:
+                                      training_load=None, existing_ressentis: str = "") -> str:
     jour_fr = JOURS_FR[jour.strftime("%A")]
     date_fr = jour.strftime("%d/%m/%Y")
     tl_str = str(int(round(float(training_load)))) if training_load and float(training_load) > 0 else ""
     charge_part = f" · ⚡ **Charge : {tl_str}**" if tl_str else ""
     corps = "\n".join(f"> {l}" for l in preview.strip().splitlines()) if preview.strip() else f"> **{km_str} km**"
-    return (
+    header = (
         f"⌚ <@{DISCORD_USER_ID}> Séance COROS synchronisée !\n\n"
         f"**📅 {jour_fr} {date_fr}** — **{km_str} km**{charge_part}\n"
         f"{corps}\n\n"
-        f"C'est déjà noté dans le tableur. Ajoute tes ressentis en 1 clic 👇"
     )
+    if (existing_ressentis or "").strip():
+        return (
+            f"{header}"
+            f"✅ **Séance complète dans le tableur** (fusionnée avec tes ressentis déjà enregistrés) :\n"
+            f"{_format_ressentis_quote(existing_ressentis)}"
+        )
+    return f"{header}C'est déjà noté dans le tableur. Ajoute tes ressentis en 1 clic 👇"
 
 
 def _format_coros_strength_discord_msg(jour: date, nom: str, preview: str,
-                                       training_load=None) -> str:
+                                       training_load=None, existing_ressentis: str = "") -> str:
     jour_fr = JOURS_FR[jour.strftime("%A")]
     date_fr = jour.strftime("%d/%m/%Y")
     tl_str = str(int(round(float(training_load)))) if training_load and float(training_load) > 0 else ""
     charge_part = f" · ⚡ **Charge : {tl_str}**" if tl_str else ""
     titre = f" — **{nom}**" if nom else ""
     corps = "\n".join(f"> {l}" for l in preview.strip().splitlines()) if preview.strip() else "> **Séance musculation terminée**"
-    return (
+    header = (
         f"💪⌚ <@{DISCORD_USER_ID}> Séance musculation COROS synchronisée !\n\n"
         f"**📅 {jour_fr} {date_fr}**{titre}{charge_part}\n"
         f"{corps}\n\n"
-        f"Notée séparément de ta course (km intacts). Ajoute tes ressentis muscu en 1 clic 👇"
     )
+    if (existing_ressentis or "").strip():
+        return (
+            f"{header}"
+            f"✅ **Séance muscu complète dans le tableur** (km course intacts, fusionnée avec tes ressentis déjà enregistrés) :\n"
+            f"{_format_ressentis_quote(existing_ressentis)}"
+        )
+    return f"{header}Notée séparément de ta course (km intacts). Ajoute tes ressentis muscu en 1 clic 👇"
 
 
 def _sync_coros_running_day_direct(jour: date, row_idx: int, rows: list) -> dict:
     """Importe directement les sorties course COROS du jour exact `jour` via API Training Hub."""
     date_iso = jour.isoformat()
+    row = rows[row_idx]
+    existing_ress_cell = row[COL_RESSENTIS].strip() if len(row) > COL_RESSENTIS else ""
+
     imported_ids = _get_imported_coros_ids()
     activities = coros_api.list_activities(date_iso, date_iso)
     candidates = [
@@ -798,10 +866,14 @@ def _sync_coros_running_day_direct(jour: date, row_idx: int, rows: list) -> dict
     ]
     if not candidates:
         already_day = [a for a in activities if a.get("is_running") and a.get("date") == date_iso]
-        return {"status": "already_imported" if already_day else "not_found", "items": []}
+        return {
+            "status": "already_imported" if already_day else "not_found",
+            "items": [],
+            "existing_ressentis": _extract_user_running_ressentis(existing_ress_cell, before_import=False),
+        }
 
+    existing_user_ress = _extract_user_running_ressentis(existing_ress_cell, before_import=True)
     kmc = km_jour_col(rows)
-    row = rows[row_idx]
     seance_prevue = row[COL_SEANCE].strip() if len(row) > COL_SEANCE else ""
     existing_km_txt = row[kmc].strip() if len(row) > kmc else ""
     cumul_km = 0.0
@@ -851,13 +923,16 @@ def _sync_coros_running_day_direct(jour: date, row_idx: int, rows: list) -> dict
             "preview": preview,
         })
 
-    return {"status": "imported", "items": results}
+    return {"status": "imported", "items": results, "existing_ressentis": existing_user_ress}
 
 
 def _sync_coros_strength_day_direct(jour: date) -> dict:
     """Importe directement les séances de musculation COROS du jour exact `jour`
     sans JAMAIS toucher Km_journee (col H)."""
     date_iso = jour.isoformat()
+    muscu_map = get_muscu_by_date()
+    existing_m_ress = (muscu_map.get(date_iso) or {}).get("ressentis", "")
+
     imported_ids = _get_imported_coros_ids()
     activities = coros_api.list_activities(date_iso, date_iso)
     candidates = [
@@ -866,8 +941,13 @@ def _sync_coros_strength_day_direct(jour: date) -> dict:
     ]
     if not candidates:
         already_day = [a for a in activities if a.get("is_strength") and a.get("date") == date_iso]
-        return {"status": "already_imported" if already_day else "not_found", "items": []}
+        return {
+            "status": "already_imported" if already_day else "not_found",
+            "items": [],
+            "existing_ressentis": _extract_user_strength_ressentis(existing_m_ress, before_import=False),
+        }
 
+    existing_user_m_ress = _extract_user_strength_ressentis(existing_m_ress, before_import=True)
     rows = get_rows()
     row_idx = find_row(rows, date_iso)
     results = []
@@ -898,7 +978,7 @@ def _sync_coros_strength_day_direct(jour: date) -> dict:
             "summary": summary,
             "preview": preview,
         })
-    return {"status": "imported", "items": results}
+    return {"status": "imported", "items": results, "existing_ressentis": existing_user_m_ress}
 
 
 def _sync_biblio_coros_sheet(items: list[dict]):
@@ -1343,6 +1423,38 @@ class CorosRessentisModal(ui.Modal, title="📝 Tes ressentis (synchro COROS)"):
                 content=f"🏃✅ <@{DISCORD_USER_ID}> **Ressentis ajoutés ({date_fr}) :** {r}")
 
 
+async def _nettoyer_bouton_coros_recent(channel, date_fr: str, custom_id: str,
+                                        split_marker: str, closing_line: str) -> bool:
+    """Si une notif COROS pour `date_fr` vient d'arriver pendant que Loys saisissait
+    ses ressentis dans une modale, retire son bouton « Ajouter mes ressentis » pour
+    éviter toute demande en double."""
+    if not channel or not bot.user:
+        return False
+    try:
+        async for msg in channel.history(limit=10):
+            if msg.author.id != bot.user.id:
+                continue
+            if date_fr not in (msg.content or ""):
+                continue
+            has_btn = any(
+                getattr(child, "custom_id", None) == custom_id
+                for row in (msg.components or [])
+                for child in getattr(row, "children", [])
+            )
+            if not has_btn:
+                continue
+            base = (
+                msg.content.split(split_marker)[0].rstrip()
+                if split_marker in msg.content
+                else msg.content
+            )
+            await msg.edit(content=f"{base}\n\n{closing_line}", view=None)
+            return True
+    except Exception as e:
+        print(f"⚠️ Nettoyage bouton COROS ({date_fr}) ignoré : {e}")
+    return False
+
+
 class RessentisSeulsModal(ui.Modal, title="📝 Tes ressentis"):
     """Enregistre uniquement les ressentis en col F SANS toucher Km_journee (col H) :
     utile pour une séance sans course (Mobilité) ou pour noter ses sensations avant
@@ -1366,13 +1478,32 @@ class RessentisSeulsModal(ui.Modal, title="📝 Tes ressentis"):
         await interaction.response.defer()
         rows = await asyncio.to_thread(get_rows)
         existant = ""
-        if self.row_index < len(rows) and len(rows[self.row_index]) > COL_RESSENTIS:
-            existant = rows[self.row_index][COL_RESSENTIS].strip()
+        km_already = ""
+        if self.row_index < len(rows):
+            row = rows[self.row_index]
+            if len(row) > COL_RESSENTIS:
+                existant = row[COL_RESSENTIS].strip()
+            kmc = km_jour_col(rows)
+            if len(row) > kmc:
+                km_already = row[kmc].strip()
         nouveau = f"{existant}\n\nRessentis : {r}" if existant else r
         await asyncio.to_thread(write_cell, self.row_index, COL_RESSENTIS, nouveau)
         date_fr = self.jour.strftime("%d/%m/%Y")
         if self.non_course:
             txt = f"✅ <@{DISCORD_USER_ID}> Séance du **{date_fr}** validée !\n**Ressentis :** {r}"
+        elif km_already:
+            # Cas rare : la synchro COROS s'est terminée pendant que Loys tapait dans la modale
+            await _nettoyer_bouton_coros_recent(
+                interaction.channel,
+                date_fr,
+                "btn_coros_ressentis",
+                "\n\nC'est déjà noté",
+                "✅ **Séance complète dans le tableur** (ressentis enregistrés ci-dessous).",
+            )
+            txt = (
+                f"🏃✅ <@{DISCORD_USER_ID}> **Ressentis enregistrés ({date_fr}) :** {r}\n"
+                f"_Séance complète avec tes données COROS ({km_already} km) déjà dans le tableur ! 🎉_"
+            )
         else:
             txt = (f"📝 <@{DISCORD_USER_ID}> **Ressentis enregistrés ({date_fr}) :** {r}\n"
                    f"_Tes km, splits, FC et charge seront ajoutés automatiquement dès la synchro COROS._")
@@ -1382,15 +1513,33 @@ class RessentisSeulsModal(ui.Modal, title="📝 Tes ressentis"):
             await interaction.followup.send(content=txt)
 
 
+class CompleterRessentisView(ui.View):
+    """Bouton secondaire (éphémère) si Loys clique sur ✅ Séance faite alors que la
+    séance est déjà complète (km + ressentis), au cas où il voudrait ajouter une remarque."""
+    def __init__(self, row_index: int, jour: date):
+        super().__init__(timeout=180)
+        self.row_index = row_index
+        self.jour      = jour
+
+    @ui.button(label="➕ Compléter mes ressentis", style=discord.ButtonStyle.secondary)
+    async def completer(self, interaction: discord.Interaction, button: ui.Button):
+        await interaction.response.send_modal(
+            CorosRessentisModal(self.row_index, self.jour, edit_original=False))
+
+
 class SyncFallbackView(ui.View):
     """Options de secours (éphémères) quand une sortie n'est pas encore remontée sur COROS
     ou pour une sortie réalisée sans montre."""
-    def __init__(self, row_index: int, km_col: int, jour: date, multi: bool = False):
+    def __init__(self, row_index: int, km_col: int, jour: date,
+                 multi: bool = False, has_ressentis: bool = False):
         super().__init__(timeout=180)
         self.row_index = row_index
         self.km_col    = km_col
         self.jour      = jour
         self.multi     = multi
+        if has_ressentis:
+            self.ressentis_seuls.label = "➕ Compléter mes ressentis"
+            self.ressentis_seuls.style = discord.ButtonStyle.secondary
 
     @ui.button(label="📝 Noter mes ressentis seuls", style=discord.ButtonStyle.primary)
     async def ressentis_seuls(self, interaction: discord.Interaction, button: ui.Button):
@@ -1418,9 +1567,11 @@ class MuscuRessentisFallbackView(ui.View):
 async def _traiter_seance_course_faite(interaction: discord.Interaction, multi: bool = False):
     """Flux principal du bouton « ✅ Séance faite » / « ✅ Course faite » :
     - Plus de champ km demandé par défaut !
-    - Si déjà synchronisée (km déjà renseignés) → ouvre directement les ressentis seuls.
+    - Si déjà synchronisée (km déjà renseignés) → ouvre directement les ressentis seuls
+      (ou confirme que c'est déjà complet si les ressentis sont déjà présents).
     - Sinon → lance la synchro COROS immédiate (API directe ~2–3 s, sinon routine cloud),
-      affiche le récap (km, splits, FC, charge) + le bouton « 📝 Ajouter mes ressentis ».
+      affiche le récap (km, splits, FC, charge) + le bouton « 📝 Ajouter mes ressentis »
+      UNIQUEMENT si les ressentis n'ont pas déjà été saisis avant la synchro.
     - Si aucune sortie sur COROS (montre non synchro / sortie sans montre) → propose
       « 📝 Noter mes ressentis seuls » (sans bloquer COROS) ou « ✍️ Saisie manuelle (+ km) »."""
     jour = date_du_message_coros(interaction)
@@ -1438,6 +1589,8 @@ async def _traiter_seance_course_faite(interaction: discord.Interaction, multi: 
     typ_txt    = type_de_ligne(rows, row_idx)
     kmc        = km_jour_col(rows)
     km_val     = row[kmc].strip() if len(row) > kmc else ""
+    ress_cell  = row[COL_RESSENTIS].strip() if len(row) > COL_RESSENTIS else ""
+    existing_user_ress = _extract_user_running_ressentis(ress_cell, before_import=False)
 
     # Séance hors course (ex : Mobilité seule) → ressentis uniquement, pas de km
     if not multi:
@@ -1450,8 +1603,19 @@ async def _traiter_seance_course_faite(interaction: discord.Interaction, multi: 
                 RessentisSeulsModal(row_idx, jour, edit_original=True, non_course=True))
             return
 
-    # Sortie déjà synchronisée (km déjà présents) → ressentis seuls directement
+    # Sortie déjà synchronisée (km déjà présents) → ressentis seuls si manquants, sinon confirmation
     if km_val:
+        if existing_user_ress:
+            await interaction.response.send_message(
+                content=(
+                    f"✅ Ta séance du **{date_fr}** est déjà complète (**{km_val} km** + ressentis enregistrés) :\n"
+                    f"{_format_ressentis_quote(existing_user_ress)}\n\n"
+                    f"_Tu peux ajouter un complément si besoin :_"
+                ),
+                view=CompleterRessentisView(row_idx, jour),
+                ephemeral=True,
+            )
+            return
         await interaction.response.send_modal(
             CorosRessentisModal(row_idx, jour, edit_original=not multi))
         return
@@ -1464,39 +1628,66 @@ async def _traiter_seance_course_faite(interaction: discord.Interaction, multi: 
             res = await asyncio.to_thread(_sync_coros_running_day_direct, jour, row_idx, rows)
             status = res.get("status")
             items = res.get("items") or []
+            already_ress = res.get("existing_ressentis", "")
             if status == "imported" and items:
+                view_out = None if already_ress else CorosRessentisView()
                 if not multi and len(items) == 1:
                     it = items[0]
                     msg = _format_coros_running_discord_msg(
-                        jour, it["preview"], it["km_total"], training_load=it.get("training_load")
+                        jour, it["preview"], it["km_total"],
+                        training_load=it.get("training_load"),
+                        existing_ressentis=already_ress,
                     )
-                    await interaction.edit_original_response(content=msg, view=CorosRessentisView())
+                    await interaction.edit_original_response(content=msg, view=view_out)
                 else:
                     for it in items:
                         msg = _format_coros_running_discord_msg(
-                            jour, it["preview"], it["km"], training_load=it.get("training_load")
+                            jour, it["preview"], it["km"],
+                            training_load=it.get("training_load"),
+                            existing_ressentis=already_ress,
                         )
-                        await interaction.followup.send(content=msg, view=CorosRessentisView())
+                        if view_out is not None:
+                            await interaction.followup.send(content=msg, view=view_out)
+                        else:
+                            await interaction.followup.send(content=msg)
                 return
             if status == "already_imported":
-                await interaction.followup.send(
-                    content=(
-                        f"⌚ Ta sortie COROS du **{date_fr}** est déjà enregistrée dans le tableur !\n"
-                        f"Clique ci-dessous pour ajouter tes ressentis 👇"
-                    ),
-                    view=CorosRessentisView(),
-                    ephemeral=True,
-                )
+                if already_ress:
+                    await interaction.followup.send(
+                        content=(
+                            f"✅ Ta sortie COROS du **{date_fr}** est déjà enregistrée dans le tableur "
+                            f"avec tes ressentis :\n{_format_ressentis_quote(already_ress)}"
+                        ),
+                        ephemeral=True,
+                    )
+                else:
+                    await interaction.followup.send(
+                        content=(
+                            f"⌚ Ta sortie COROS du **{date_fr}** est déjà enregistrée dans le tableur !\n"
+                            f"Clique ci-dessous pour ajouter tes ressentis 👇"
+                        ),
+                        view=CorosRessentisView(),
+                        ephemeral=True,
+                    )
                 return
             if status == "not_found":
-                await interaction.followup.send(
-                    content=(
+                if existing_user_ress:
+                    txt_nf = (
+                        f"⌚ **Aucune sortie course détectée sur COROS pour le {date_fr}.**\n"
+                        f"Tes ressentis sont déjà enregistrés ✅. Ouvre l'app COROS sur ton téléphone "
+                        f"pour synchroniser ta montre, puis reclique sur **✅ Séance faite** "
+                        f"(ou saisis tes km manuellement si sortie sans montre) :"
+                    )
+                else:
+                    txt_nf = (
                         f"⌚ **Aucune sortie course détectée sur COROS pour le {date_fr}.**\n"
                         f"Ouvre l'app COROS sur ton téléphone pour synchroniser ta montre, "
                         f"puis reclique sur **✅ Séance faite**.\n\n"
                         f"Ou si tu veux noter tes ressentis tout de suite (ou sortie sans montre) :"
-                    ),
-                    view=SyncFallbackView(row_idx, kmc, jour, multi=multi),
+                    )
+                await interaction.followup.send(
+                    content=txt_nf,
+                    view=SyncFallbackView(row_idx, kmc, jour, multi=multi, has_ressentis=bool(existing_user_ress)),
                     ephemeral=True,
                 )
                 return
@@ -1511,29 +1702,52 @@ async def _traiter_seance_course_faite(interaction: discord.Interaction, multi: 
     )
     warn = f"\n_⚠️ Synchro directe COROS indisponible ({direct_err})_" if direct_err else ""
     if fired:
-        await interaction.followup.send(
-            content=(
-                f"⌚ **Synchro COROS lancée pour le {date_fr} !**{warn}\n"
-                f"Tes km, splits, FC et charge vont arriver ici dans ~20–30 s avec le bouton "
-                f"**📝 Ajouter mes ressentis**.\n\n"
-                f"_Ou tu peux déjà noter tes ressentis seuls (sans km) ci-dessous :_"
-            ),
-            view=SyncFallbackView(row_idx, kmc, jour, multi=multi),
-            ephemeral=True,
-        )
+        if existing_user_ress:
+            await interaction.followup.send(
+                content=(
+                    f"⌚ **Synchro COROS lancée pour le {date_fr} !**{warn}\n"
+                    f"Tes ressentis sont déjà enregistrés ✅ — tes km, splits, FC et charge vont arriver "
+                    f"ici dans ~20–30 s et compléter ta séance automatiquement."
+                ),
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                content=(
+                    f"⌚ **Synchro COROS lancée pour le {date_fr} !**{warn}\n"
+                    f"Tes km, splits, FC et charge vont arriver ici dans ~20–30 s avec le bouton "
+                    f"**📝 Ajouter mes ressentis**.\n\n"
+                    f"_Ou tu peux déjà noter tes ressentis seuls (sans km) ci-dessous — ils seront fusionnés automatiquement :_"
+                ),
+                view=SyncFallbackView(row_idx, kmc, jour, multi=multi),
+                ephemeral=True,
+            )
     else:
         run = int(next_routine_run().timestamp())
-        await interaction.followup.send(
-            content=(
-                f"⌚ **Synchro COROS immédiate non configurée sur Railway** "
-                f"(`COROS_EMAIL`/`COROS_PASSWORD` ou `CLAUDE_ROUTINE_TOKEN`).{warn}\n"
-                f"Prochain passage automatique : <t:{run}:t> (<t:{run}:R>).\n\n"
-                f"Tu peux déjà noter tes **ressentis seuls** maintenant — tes km, splits, FC et "
-                f"charge COROS seront ajoutés automatiquement sans rien écraser :"
-            ),
-            view=SyncFallbackView(row_idx, kmc, jour, multi=multi),
-            ephemeral=True,
-        )
+        if existing_user_ress:
+            await interaction.followup.send(
+                content=(
+                    f"⌚ **Synchro COROS immédiate non configurée sur Railway** "
+                    f"(`COROS_EMAIL`/`COROS_PASSWORD` ou `CLAUDE_ROUTINE_TOKEN`).{warn}\n"
+                    f"Prochain passage automatique : <t:{run}:t> (<t:{run}:R>).\n\n"
+                    f"Tes ressentis sont déjà enregistrés ✅ — tes km, splits, FC et charge COROS "
+                    f"seront ajoutés automatiquement au prochain passage :"
+                ),
+                view=SyncFallbackView(row_idx, kmc, jour, multi=multi, has_ressentis=True),
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                content=(
+                    f"⌚ **Synchro COROS immédiate non configurée sur Railway** "
+                    f"(`COROS_EMAIL`/`COROS_PASSWORD` ou `CLAUDE_ROUTINE_TOKEN`).{warn}\n"
+                    f"Prochain passage automatique : <t:{run}:t> (<t:{run}:R>).\n\n"
+                    f"Tu peux déjà noter tes **ressentis seuls** maintenant — tes km, splits, FC et "
+                    f"charge COROS seront ajoutés automatiquement sans rien écraser :"
+                ),
+                view=SyncFallbackView(row_idx, kmc, jour, multi=multi),
+                ephemeral=True,
+            )
 
 
 class CorosRessentisView(ui.View):
@@ -1806,6 +2020,13 @@ class MuscuRessentisModal(ui.Modal, title="💪 Valider ma séance de muscu"):
         if row_idx is not None:
             titre = f"💪 Musculation ({self.nom})" if self.nom and self.nom.lower() != "musculation" else "💪 Musculation"
             await asyncio.to_thread(_append_donnees_ressentis, row_idx, f"{titre} : {r}", rows)
+        await _nettoyer_bouton_coros_recent(
+            interaction.channel,
+            self.jour.strftime("%d/%m/%Y"),
+            "btn_coros_muscu_ressentis",
+            "\n\nNotée séparément",
+            "✅ **Séance muscu complète dans le tableur** (ressentis enregistrés ci-dessous).",
+        )
         await interaction.followup.send(
             content=(
                 f"💪✅ <@{DISCORD_USER_ID}> **Musculation validée ({date_fr}) !**\n"
@@ -1918,11 +2139,18 @@ async def _ouvrir_valider_muscu(interaction: discord.Interaction):
         res = await asyncio.to_thread(_sync_coros_strength_day_direct, jour)
         items = res.get("items") or []
         if res.get("status") == "imported" and items:
+            already_s = res.get("existing_ressentis", "")
+            view_s = None if already_s else CorosMuscuRessentisView()
             for it in items:
                 msg = _format_coros_strength_discord_msg(
-                    jour, it["nom"], it["preview"], training_load=it.get("training_load")
+                    jour, it["nom"], it["preview"],
+                    training_load=it.get("training_load"),
+                    existing_ressentis=already_s,
                 )
-                await interaction.followup.send(content=msg, view=CorosMuscuRessentisView())
+                if view_s is not None:
+                    await interaction.followup.send(content=msg, view=view_s)
+                else:
+                    await interaction.followup.send(content=msg)
             return
     except Exception as e:
         print(f"⚠️ Synchro directe COROS muscu échouée ({date_iso}) : {e}")
@@ -2601,18 +2829,32 @@ async def cmd_sync(ctx, *, arg: str = ""):
                     r_idx = find_row(rows, d.isoformat())
                     if r_idx is not None:
                         res_r = await asyncio.to_thread(_sync_coros_running_day_direct, d, r_idx, rows)
+                        already_r = res_r.get("existing_ressentis", "")
+                        view_r = None if already_r else CorosRessentisView()
                         for it in res_r.get("items") or []:
                             msg = _format_coros_running_discord_msg(
-                                d, it["preview"], it["km"], training_load=it.get("training_load")
+                                d, it["preview"], it["km"],
+                                training_load=it.get("training_load"),
+                                existing_ressentis=already_r,
                             )
-                            await ctx.channel.send(content=msg, view=CorosRessentisView())
+                            if view_r is not None:
+                                await ctx.channel.send(content=msg, view=view_r)
+                            else:
+                                await ctx.channel.send(content=msg)
                             imported_any = True
                     res_s = await asyncio.to_thread(_sync_coros_strength_day_direct, d)
+                    already_s = res_s.get("existing_ressentis", "")
+                    view_s = None if already_s else CorosMuscuRessentisView()
                     for it in res_s.get("items") or []:
                         msg = _format_coros_strength_discord_msg(
-                            d, it["nom"], it["preview"], training_load=it.get("training_load")
+                            d, it["nom"], it["preview"],
+                            training_load=it.get("training_load"),
+                            existing_ressentis=already_s,
                         )
-                        await ctx.channel.send(content=msg, view=CorosMuscuRessentisView())
+                        if view_s is not None:
+                            await ctx.channel.send(content=msg, view=view_s)
+                        else:
+                            await ctx.channel.send(content=msg)
                         imported_any = True
                 if not imported_any:
                     await ctx.channel.send(

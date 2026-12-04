@@ -467,23 +467,87 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
     }
 
 
+def _is_coros_running_block(b: str) -> bool:
+    """True si le paragraphe provient d'un import automatique COROS course."""
+    return b.startswith("⌚") or bool(re.match(r"^(?:⏱️?\s*)?coros\s*[—–\-:]", b, re.IGNORECASE))
+
+
+def _is_coros_strength_block(b: str) -> bool:
+    """True si le paragraphe provient d'un import automatique COROS musculation."""
+    return b.startswith(("💪 COROS", "⌚")) or bool(
+        re.match(r"^(?:💪\s*)?(?:⌚\s*|⏱️?\s*)?coros(?:\s+muscu)?\s*[—–\-:]", b, re.IGNORECASE)
+    )
+
+
+def _extract_user_running_ressentis(cell_text: str, *, before_import: bool = False) -> str:
+    """Extrait les ressentis course saisis par Loys en col F, en ignorant les blocs
+    auto-importés COROS (« ⌚ COROS — ... ») et les blocs musculation (« 💪 ... »).
+    Si before_import=True et qu'un bloc COROS course existe déjà ce jour-là (double
+    sortie), renvoie '' afin de laisser Loys commenter la 2e sortie."""
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", (cell_text or "").strip()) if b.strip()]
+    if before_import and any(_is_coros_running_block(b) for b in blocks):
+        return ""
+    user_blocks = []
+    for b in blocks:
+        if b.startswith("💪") or _is_coros_running_block(b):
+            continue
+        cleaned = re.sub(r"^ressentis\s*:\s*", "", b, flags=re.IGNORECASE).strip()
+        if cleaned:
+            user_blocks.append(cleaned)
+    return "\n\n".join(user_blocks)
+
+
+def _extract_user_strength_ressentis(cell_text: str, *, before_import: bool = False) -> str:
+    """Extrait les ressentis muscu saisis par Loys dans l'onglet « Musculation » col G,
+    en ignorant les blocs auto-importés COROS (« 💪 COROS Muscu — ... »)."""
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", (cell_text or "").strip()) if b.strip()]
+    if before_import and any(_is_coros_strength_block(b) for b in blocks):
+        return ""
+    user_blocks = []
+    for b in blocks:
+        if _is_coros_strength_block(b):
+            continue
+        cleaned = re.sub(r"^ressentis(?:\s+muscu)?\s*:\s*", "", b, flags=re.IGNORECASE).strip()
+        if cleaned:
+            user_blocks.append(cleaned)
+    return "\n\n".join(user_blocks)
+
+
+def _format_ressentis_quote(ressentis: str, max_chars: int = 400) -> str:
+    txt = (ressentis or "").strip()
+    if len(txt) > max_chars:
+        txt = txt[:max_chars - 1].rstrip() + "…"
+    return "\n".join(f"> {l}" for l in txt.splitlines() if l.strip())
+
+
 def build_coros_discord_payload(date_iso: str, preview: str, km_str: str,
-                                training_load=None) -> dict:
-    """Message Discord post-synchro COROS avec bouton « 📝 Ajouter mes ressentis ».
-    Le custom_id `btn_coros_ressentis` est géré par CorosRessentisView dans bot.py."""
+                                training_load=None, existing_ressentis: str = "") -> dict:
+    """Message Discord post-synchro COROS.
+    Si Loys a déjà saisi ses ressentis avant la synchro, confirme la fusion sans
+    redemander ses ressentis ni afficher le bouton « 📝 Ajouter mes ressentis ».
+    Sinon, affiche le bouton `btn_coros_ressentis` géré par CorosRessentisView."""
     d = date.fromisoformat(date_iso)
     jour_fr = sb.JOURS_FR[d.strftime("%A")]
     date_fr = d.strftime("%d/%m/%Y")
     tl_str = _fmt_num(training_load)
     charge_part = f" · ⚡ **Charge : {tl_str}**" if tl_str else ""
     corps = "\n".join(f"> {l}" for l in preview.strip().splitlines()) if preview.strip() else f"> **{km_str} km**"
+    header = (
+        f"⌚ <@{sb.USER_ID}> Séance COROS synchronisée automatiquement !\n\n"
+        f"**📅 {jour_fr} {date_fr}** — **{km_str} km**{charge_part}\n"
+        f"{corps}\n\n"
+    )
+    if (existing_ressentis or "").strip():
+        quote = _format_ressentis_quote(existing_ressentis)
+        return {
+            "content": (
+                f"{header}"
+                f"✅ **Séance complète dans le tableur** (fusionnée avec tes ressentis déjà enregistrés) :\n"
+                f"{quote}"
+            ),
+        }
     return {
-        "content": (
-            f"⌚ <@{sb.USER_ID}> Séance COROS synchronisée automatiquement !\n\n"
-            f"**📅 {jour_fr} {date_fr}** — **{km_str} km**{charge_part}\n"
-            f"{corps}\n\n"
-            f"C'est déjà noté dans le tableur. Ajoute tes ressentis en 1 clic 👇"
-        ),
+        "content": f"{header}C'est déjà noté dans le tableur. Ajoute tes ressentis en 1 clic 👇",
         "components": [
             {
                 "type": 1,
@@ -526,6 +590,7 @@ def cmd_apply_import(plan: dict) -> dict:
     row = rows[idx]
     existing_km_txt = row[kmc].strip() if len(row) > kmc else ""
     existing_ress = row[sb.COL_RESSENTIS].strip() if len(row) > sb.COL_RESSENTIS else ""
+    existing_user_ress = _extract_user_running_ressentis(existing_ress, before_import=True)
 
     km_written = ""
     if km_raw is not None and str(km_raw).strip() != "":
@@ -541,6 +606,8 @@ def cmd_apply_import(plan: dict) -> dict:
 
     tl_str = _fmt_num(tl_raw)
     if summary:
+        if not _is_coros_running_block(summary):
+            summary = f"⌚ COROS — {summary}"
         if tl_str and "charge" not in summary.lower():
             summary = f"{summary} · Charge : {tl_str}"
         new_ress = f"{existing_ress}\n\n{summary}" if existing_ress else summary
@@ -551,7 +618,11 @@ def cmd_apply_import(plan: dict) -> dict:
 
     discord_id = None
     if not skip_discord:
-        payload = build_coros_discord_payload(date_iso, preview, km_written or "0", training_load=tl_str)
+        payload = build_coros_discord_payload(
+            date_iso, preview, km_written or "0",
+            training_load=tl_str,
+            existing_ressentis=existing_user_ress,
+        )
         sent = sb.send_payload(payload)
         discord_id = sent.get("id")
 
@@ -561,6 +632,7 @@ def cmd_apply_import(plan: dict) -> dict:
         "coros_id": coros_id,
         "km": km_written,
         "training_load": tl_str,
+        "has_existing_ressentis": bool(existing_user_ress),
         "discord_message_id": discord_id,
     }
 
@@ -576,9 +648,10 @@ def cmd_mark_pushed(plan: dict) -> dict:
 
 
 def build_coros_strength_discord_payload(date_iso: str, nom: str, preview: str,
-                                         training_load=None) -> dict:
-    """Message Discord post-synchro COROS MUSCULATION avec bouton ressentis dédié.
-    Le custom_id `btn_coros_muscu_ressentis` est géré par CorosMuscuRessentisView dans bot.py."""
+                                         training_load=None, existing_ressentis: str = "") -> dict:
+    """Message Discord post-synchro COROS MUSCULATION.
+    Si Loys a déjà saisi ses ressentis muscu avant la synchro, confirme la fusion sans
+    redemander ses ressentis ni afficher le bouton `btn_coros_muscu_ressentis`."""
     d = date.fromisoformat(date_iso)
     jour_fr = sb.JOURS_FR[d.strftime("%A")]
     date_fr = d.strftime("%d/%m/%Y")
@@ -586,13 +659,22 @@ def build_coros_strength_discord_payload(date_iso: str, nom: str, preview: str,
     charge_part = f" · ⚡ **Charge : {tl_str}**" if tl_str else ""
     titre = f" — **{nom}**" if nom else ""
     corps = "\n".join(f"> {l}" for l in preview.strip().splitlines()) if preview.strip() else "> **Séance musculation terminée**"
+    header = (
+        f"💪⌚ <@{sb.USER_ID}> Séance musculation COROS synchronisée automatiquement !\n\n"
+        f"**📅 {jour_fr} {date_fr}**{titre}{charge_part}\n"
+        f"{corps}\n\n"
+    )
+    if (existing_ressentis or "").strip():
+        quote = _format_ressentis_quote(existing_ressentis)
+        return {
+            "content": (
+                f"{header}"
+                f"✅ **Séance muscu complète dans le tableur** (km course intacts, fusionnée avec tes ressentis déjà enregistrés) :\n"
+                f"{quote}"
+            ),
+        }
     return {
-        "content": (
-            f"💪⌚ <@{sb.USER_ID}> Séance musculation COROS synchronisée automatiquement !\n\n"
-            f"**📅 {jour_fr} {date_fr}**{titre}{charge_part}\n"
-            f"{corps}\n\n"
-            f"Notée séparément de ta course (km intacts). Ajoute tes ressentis muscu en 1 clic 👇"
-        ),
+        "content": f"{header}Notée séparément de ta course (km intacts). Ajoute tes ressentis muscu en 1 clic 👇",
         "components": [
             {
                 "type": 1,
@@ -741,8 +823,9 @@ def cmd_apply_strength_import(plan: dict) -> dict:
                 return {"status": "duplicate", "coros_id": coros_id, "date": date_iso}
 
     tl_str = _fmt_num(tl_raw)
-    if summary and not summary.startswith("💪"):
-        summary = f"💪 {summary}"
+    if summary and not _is_coros_strength_block(summary):
+        body_s = summary.lstrip("💪 ").strip()
+        summary = f"💪 COROS Muscu — {body_s}" if body_s else "💪 COROS Muscu"
     if summary and tl_str and "charge" not in summary.lower():
         summary = f"{summary} · Charge : {tl_str}"
 
@@ -751,6 +834,7 @@ def cmd_apply_strength_import(plan: dict) -> dict:
     # 1) Mise à jour / ajout dans l'onglet « Musculation »
     muscu_rows = get_muscu_rows(svc)
     row_num = _find_muscu_row_num(muscu_rows, date_iso)
+    existing_m_ress = ""
     if row_num:
         cur = list(muscu_rows[row_num - 1])
         while len(cur) < len(MUSCU_HEADERS):
@@ -780,6 +864,8 @@ def cmd_apply_strength_import(plan: dict) -> dict:
             body={"values": [new_m]},
         ).execute()
 
+    existing_user_m_ress = _extract_user_strength_ressentis(existing_m_ress, before_import=True)
+
     # 2) Append propre dans « Données Loys » col F (pour visibilité coach Nico), SANS toucher col H (km)
     rows = sb.get_all_rows()
     idx = sb.find_row_for_date(rows, date_iso)
@@ -795,7 +881,11 @@ def cmd_apply_strength_import(plan: dict) -> dict:
 
     discord_id = None
     if not skip_discord:
-        payload = build_coros_strength_discord_payload(date_iso, nom, preview, training_load=tl_str)
+        payload = build_coros_strength_discord_payload(
+            date_iso, nom, preview,
+            training_load=tl_str,
+            existing_ressentis=existing_user_m_ress,
+        )
         sent = sb.send_payload(payload)
         discord_id = sent.get("id")
 
@@ -805,6 +895,7 @@ def cmd_apply_strength_import(plan: dict) -> dict:
         "coros_id": coros_id,
         "nom": nom,
         "training_load": tl_str,
+        "has_existing_ressentis": bool(existing_user_m_ress),
         "discord_message_id": discord_id,
     }
 
