@@ -456,6 +456,13 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
             "Idem entre deux blocs si aucune récup n'est indiquée : insérer une récup manuelle (sectionType=3, targetType=4).",
             "Gammes et retour au calme sans chiffre -> étape ouverte appui bouton Lap (targetType=4).",
         ],
+        "coros_import_rules": [
+            "OBLIGATOIRE pour chaque sortie course importée : appeler `queryActivityLapData` (en plus de `getActivityDetail`) pour récupérer TOUS les laps avec leur allure ET leur FC moyenne (`avgHr`). Priorité au groupe de laps structurés/manuels (`type: 2`) s'il existe et comporte plusieurs étapes, sinon auto-laps au km (`type: 10`).",
+            "FORMAT OBLIGATOIRE pour `summary` (reprendre exactement le style de suivi de Loys pour le coach Nico — PAS de ligne vide à l'intérieur du bloc COROS) : commencer par `⌚ COROS — <nom séance> (<km> km · <durée> · <allure moy> · FC moy <fc>)`, puis noter CHAQUE phase et CHAQUE intervalle avec son allure (format français `4'38/km`) ET sa FC (`- FC <bpm>`) :",
+            "  • Séance structurée (échauffement + gammes + intervalles/blocs + récup) : `Échauffement 3 km : 5'22/km - FC 154`, `Gammes (8'32) - FC 134`, puis chaque intervalle sur sa ligne (`8min : 4'38/km - FC 169 (R 1' trot : FC 159)` pour des durées variées ; ou `1. 4'47/km - FC 166`, `2. ...` pour des reps identiques ; ou `1. 1'36 (4'00/km - FC 170)` pour des distances courtes, regroupées par `Bloc 1` / `Bloc 2` si plusieurs blocs), puis `Récup 2 km : 5'59/km - FC 157`. NE JAMAIS omettre la FC d'une phase ou d'un intervalle dès qu'elle existe dans les laps.",
+            "  • Footing simple (auto-laps au km) : `⌚ COROS — Footing <durée> : <km> km (<allure>/km - FC moy <fc>)` puis chaque km (`km 1 : 5'12/km - FC 148`, `km 2 : 5'05/km - FC 160`, ...).",
+            "OBLIGATOIRE pour `discord_preview` : reprendre le MÊME détail complet phase par phase / intervalle par intervalle avec allures et FC (sans le préfixe `⌚ COROS — ` ni la charge). INTERDICTION de résumer `discord_preview` en une seule ligne.",
+        ],
         "strength_to_push": strength_to_push,
         "strength_library": strength_library,
         "needs_strength_library_sync": needs_lib_sync,
@@ -520,6 +527,54 @@ def _format_ressentis_quote(ressentis: str, max_chars: int = 400) -> str:
     return "\n".join(f"> {l}" for l in txt.splitlines() if l.strip())
 
 
+def _normalize_coros_summary(summary: str) -> str:
+    """Supprime les lignes vides internes d'un bloc COROS pour qu'il reste un seul
+    paragraphe dans la col F (évite que les splits soient confondus avec les ressentis)."""
+    lines = [l.rstrip() for l in (summary or "").strip().splitlines() if l.strip()]
+    return "\n".join(lines)
+
+
+def _strip_coros_wrapper(text: str) -> str:
+    """Retire le préfixe `⌚ COROS — ` / `💪 COROS Muscu — ` et le suffixe redondant `· Charge : ...` pour Discord."""
+    lines = [l.rstrip() for l in (text or "").strip().splitlines()]
+    if lines:
+        lines[0] = re.sub(
+            r"^(?:💪\s*)?(?:⌚\s*)?(?:coros(?:\s+muscu)?\s*[—–\-:]\s*)",
+            "",
+            lines[0],
+            flags=re.IGNORECASE,
+        ).strip()
+    if lines:
+        lines[-1] = re.sub(r"\s*[·•\-]\s*charge\s*:?\s*\d+(?:[.,]\d+)?\s*$", "", lines[-1], flags=re.IGNORECASE).strip()
+    return "\n".join(l for l in lines if l.strip())
+
+
+def _select_discord_preview(summary: str, preview: str, max_chars: int = 1350) -> str:
+    """Garantit que l'aperçu Discord conserve bien le détail complet (phases, intervalles,
+    allures et FC) de `summary` si `discord_preview` a été compressé en 1 ligne."""
+    clean_sum = _strip_coros_wrapper(summary)
+    clean_prev = _strip_coros_wrapper(preview)
+    sum_lines = [l for l in clean_sum.splitlines() if l.strip()]
+    prev_lines = [l for l in clean_prev.splitlines() if l.strip()]
+
+    chosen = clean_prev
+    if not chosen or (len(sum_lines) >= 2 and len(sum_lines) > len(prev_lines)):
+        chosen = clean_sum
+
+    if len(chosen) <= max_chars:
+        return chosen
+    kept = []
+    total = 0
+    for line in chosen.splitlines():
+        add_len = len(line) + (1 if kept else 0)
+        if total + add_len > max_chars - 30:
+            kept.append("… (suite dans le tableur)")
+            break
+        kept.append(line)
+        total += add_len
+    return "\n".join(kept)
+
+
 def build_coros_discord_payload(date_iso: str, preview: str, km_str: str,
                                 training_load=None, existing_ressentis: str = "") -> dict:
     """Message Discord post-synchro COROS.
@@ -531,7 +586,11 @@ def build_coros_discord_payload(date_iso: str, preview: str, km_str: str,
     date_fr = d.strftime("%d/%m/%Y")
     tl_str = _fmt_num(training_load)
     charge_part = f" · ⚡ **Charge : {tl_str}**" if tl_str else ""
-    corps = "\n".join(f"> {l}" for l in preview.strip().splitlines()) if preview.strip() else f"> **{km_str} km**"
+    corps = (
+        "\n".join(f"> {l}" if l.strip() else ">" for l in preview.strip().splitlines())
+        if preview.strip()
+        else f"> **{km_str} km**"
+    )
     header = (
         f"⌚ <@{sb.USER_ID}> Séance COROS synchronisée automatiquement !\n\n"
         f"**📅 {jour_fr} {date_fr}** — **{km_str} km**{charge_part}\n"
@@ -569,8 +628,9 @@ def cmd_apply_import(plan: dict) -> dict:
     coros_id = str(plan.get("coros_id") or "").strip()
     km_raw = plan.get("km")
     tl_raw = plan.get("training_load") if "training_load" in plan else plan.get("charge")
-    summary = str(plan.get("summary") or "").strip()
-    preview = str(plan.get("discord_preview") or summary).strip()
+    summary = _normalize_coros_summary(str(plan.get("summary") or ""))
+    raw_preview = str(plan.get("discord_preview") or "").strip()
+    preview = _select_discord_preview(summary, raw_preview)
     skip_discord = bool(plan.get("skip_discord", False))
 
     svc = sb.get_sheets_service()
@@ -810,8 +870,9 @@ def cmd_apply_strength_import(plan: dict) -> dict:
     coros_id = str(plan.get("coros_id") or "").strip()
     nom = str(plan.get("nom") or plan.get("name") or "Musculation").strip()
     tl_raw = plan.get("training_load") if "training_load" in plan else plan.get("charge")
-    summary = str(plan.get("summary") or "").strip()
-    preview = str(plan.get("discord_preview") or summary).strip()
+    summary = _normalize_coros_summary(str(plan.get("summary") or ""))
+    raw_preview = str(plan.get("discord_preview") or "").strip()
+    preview = _select_discord_preview(summary, raw_preview)
     skip_discord = bool(plan.get("skip_discord", False))
 
     svc = sb.get_sheets_service()

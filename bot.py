@@ -809,13 +809,67 @@ def _log_suivi_coros_import(date_iso: str, direction: str, coros_id: str,
         print(f"⚠️ Log Suivi COROS {direction} : {e}")
 
 
+def _normalize_coros_summary(summary: str) -> str:
+    """Supprime les lignes vides internes d'un bloc COROS pour qu'il reste un seul
+    paragraphe dans la col F (évite que les splits soient confondus avec les ressentis)."""
+    return "\n".join(l.rstrip() for l in (summary or "").strip().splitlines() if l.strip())
+
+
+def _select_discord_preview(summary: str, preview: str, max_chars: int = 1350) -> str:
+    """Garantit que le message Discord conserve le détail complet (phases, intervalles,
+    allures et FC) de `summary` si `preview` a été compressé, tout en restant < 2000 car."""
+    def _strip_wrap(txt: str) -> str:
+        lines = [l.rstrip() for l in (txt or "").strip().splitlines()]
+        if lines:
+            lines[0] = re.sub(
+                r"^(?:💪\s*)?(?:⌚\s*)?(?:coros(?:\s+muscu)?\s*[—–\-:]\s*)",
+                "",
+                lines[0],
+                flags=re.IGNORECASE,
+            ).strip()
+        if lines:
+            lines[-1] = re.sub(
+                r"\s*[·•\-]\s*charge\s*:?\s*\d+(?:[.,]\d+)?\s*$",
+                "",
+                lines[-1],
+                flags=re.IGNORECASE,
+            ).strip()
+        return "\n".join(l for l in lines if l.strip())
+
+    clean_sum = _strip_wrap(summary)
+    clean_prev = _strip_wrap(preview)
+    sum_lines = [l for l in clean_sum.splitlines() if l.strip()]
+    prev_lines = [l for l in clean_prev.splitlines() if l.strip()]
+
+    chosen = clean_prev
+    if not chosen or (len(sum_lines) >= 2 and len(sum_lines) > len(prev_lines)):
+        chosen = clean_sum
+
+    if len(chosen) <= max_chars:
+        return chosen
+    kept = []
+    total = 0
+    for line in chosen.splitlines():
+        add_len = len(line) + (1 if kept else 0)
+        if total + add_len > max_chars - 30:
+            kept.append("… (suite dans le tableur)")
+            break
+        kept.append(line)
+        total += add_len
+    return "\n".join(kept)
+
+
 def _format_coros_running_discord_msg(jour: date, preview: str, km_str: str,
                                       training_load=None, existing_ressentis: str = "") -> str:
     jour_fr = JOURS_FR[jour.strftime("%A")]
     date_fr = jour.strftime("%d/%m/%Y")
     tl_str = str(int(round(float(training_load)))) if training_load and float(training_load) > 0 else ""
     charge_part = f" · ⚡ **Charge : {tl_str}**" if tl_str else ""
-    corps = "\n".join(f"> {l}" for l in preview.strip().splitlines()) if preview.strip() else f"> **{km_str} km**"
+    corps = (
+        "\n".join(f"> {l}" if l.strip() else ">" for l in preview.strip().splitlines())
+        if preview.strip()
+        else f"> **{km_str} km**"
+    )
     header = (
         f"⌚ <@{DISCORD_USER_ID}> Séance COROS synchronisée !\n\n"
         f"**📅 {jour_fr} {date_fr}** — **{km_str} km**{charge_part}\n"
@@ -902,6 +956,8 @@ def _sync_coros_running_day_direct(jour: date, row_idx: int, rows: list) -> dict
             summary, preview = formatted["summary"], formatted["discord_preview"]
         else:
             summary, preview = coros_api.format_running_activity_fallback(full)
+        summary = _normalize_coros_summary(summary)
+        preview = _select_discord_preview(summary, preview)
 
         tl = full.get("training_load") or 0
         if tl and "charge" not in summary.lower():

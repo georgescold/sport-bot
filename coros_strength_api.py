@@ -979,9 +979,9 @@ def format_running_activity_fallback(activity: dict) -> tuple[str, str]:
 
     lap_lines = []
     if len(laps) > 1:
-        for i, lap in enumerate(laps[:22], start=1):
+        for i, lap in enumerate(laps[:28], start=1):
             lp = _fmt_pace(lap.get("avg_pace_sec", 0))
-            lhr = f" · FC {lap['avg_hr']}" if lap.get("avg_hr") else ""
+            lhr = f" - FC {lap['avg_hr']}" if lap.get("avg_hr") else ""
             if is_auto_km:
                 d_km = lap["distance_m"] / 1000.0
                 if i == len(laps) and d_km < 0.95:
@@ -993,13 +993,10 @@ def format_running_activity_fallback(activity: dict) -> tuple[str, str]:
                 d_m = lap["distance_m"]
                 d_txt = f"{d_m/1000:.2f} km" if d_m >= 1000 else f"{int(round(d_m))} m"
                 t_txt = _fmt_duration(lap["time_sec"])
-                lap_lines.append(f"Lap {i} ({d_txt} · {t_txt}) : {lp or '-'}{lhr}")
+                lap_lines.append(f"Phase {i} ({d_txt} · {t_txt}) : {lp or '-'}{lhr}")
 
     summary = header + ("\n" + "\n".join(lap_lines) if lap_lines else "")
-    preview_laps = lap_lines[:8]
-    if len(lap_lines) > 8:
-        preview_laps.append(f"… (+{len(lap_lines) - 8} laps dans le tableur)")
-    discord_preview = preview_header + ("\n" + "\n".join(preview_laps) if preview_laps else "")
+    discord_preview = preview_header + ("\n" + "\n".join(lap_lines) if lap_lines else "")
     return summary, discord_preview
 
 
