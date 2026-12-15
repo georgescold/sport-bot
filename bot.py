@@ -3542,6 +3542,59 @@ async def before_weekly():
 # !seance semaine), donc lue dans son contexte plutôt que séparément. Cf. bloc_note().
 
 
+def replier_anciennes_lignes(rows=None) -> bool:
+    """Replie automatiquement les anciennes lignes de « Données Loys » dans un
+    groupe Google Sheets dépliable (+) pour arriver directement sur la semaine
+    dernière + la semaine en cours + les séances à venir, sans jamais casser les
+    formules BYROW/SUMIFS en ligne 2. Idempotent (ne fait rien si déjà à jour)."""
+    rows = rows if rows is not None else get_rows(fresh=True)
+    today = aujourdhui()
+    cutoff_iso = (today - datetime.timedelta(days=today.weekday()) - datetime.timedelta(days=7)).isoformat()
+    cutoff_idx = find_row(rows, cutoff_iso)
+    if cutoff_idx is None or cutoff_idx <= 2:
+        return False
+
+    svc = sheets_svc()
+    meta = svc.spreadsheets().get(
+        spreadsheetId=SPREADSHEET_ID,
+        fields="sheets(properties(sheetId,title),rowGroups)",
+    ).execute()
+    sheet_info = next((s for s in meta.get("sheets", []) if s["properties"]["title"] == SHEET_NAME), None)
+    if not sheet_info:
+        return False
+    sheet_id = sheet_info["properties"]["sheetId"]
+    old_groups = sheet_info.get("rowGroups") or []
+
+    if (len(old_groups) == 1
+            and old_groups[0].get("range", {}).get("startIndex") == 1
+            and old_groups[0].get("range", {}).get("endIndex") == cutoff_idx):
+        return False
+
+    reqs = [{"deleteDimensionGroup": {"range": g["range"]}} for g in old_groups]
+    reqs.append({
+        "addDimensionGroup": {
+            "range": {"sheetId": sheet_id, "dimension": "ROWS", "startIndex": 1, "endIndex": cutoff_idx}
+        }
+    })
+    reqs.append({
+        "updateDimensionProperties": {
+            "range": {"sheetId": sheet_id, "dimension": "ROWS", "startIndex": 1, "endIndex": cutoff_idx},
+            "properties": {"hiddenByUser": True},
+            "fields": "hiddenByUser",
+        }
+    })
+    reqs.append({
+        "updateDimensionProperties": {
+            "range": {"sheetId": sheet_id, "dimension": "ROWS", "startIndex": cutoff_idx, "endIndex": cutoff_idx + 14},
+            "properties": {"hiddenByUser": False},
+            "fields": "hiddenByUser",
+        }
+    })
+    svc.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"requests": reqs}).execute()
+    print(f"📂 Données Loys : lignes 2..{cutoff_idx} repliées (visible dès {cutoff_iso})")
+    return True
+
+
 # ── TÂCHE 3 : RAPPEL DE SÉANCE DU JOUR : 2h00 ────────────────────────────────
 # Anciennement envoyé à 8h00 (passé à 2h00 heure de Paris à la demande de Loys).
 # ⚠️ L'étape --reminder doit rester désactivée côté routine, sinon double envoi.
@@ -3556,6 +3609,12 @@ async def morning_reminder_task():
         await asyncio.to_thread(backfill_types, rows)   # remplit la col E (type) si vide
     except Exception as e:
         print(f"⚠️ Rappel matin (lecture sheet) : {e}"); return
+
+    # Garde les anciennes lignes repliées dans « Données Loys » (vue directe sur les derniers jours)
+    try:
+        await asyncio.to_thread(replier_anciennes_lignes, rows)
+    except Exception as e:
+        print(f"⚠️ Repli anciennes lignes ignoré : {e}")
 
     # Lundi : le bloc de la semaine part AVANT le rappel du jour, dans la même
     # tâche, pour que l'ordre soit garanti et que le rappel (avec ses boutons)
