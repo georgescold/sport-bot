@@ -3542,14 +3542,14 @@ async def before_weekly():
 # !seance semaine), donc lue dans son contexte plutôt que séparément. Cf. bloc_note().
 
 
-def replier_anciennes_lignes(rows=None) -> bool:
+def replier_anciennes_lignes(rows=None, jours_visibles_passes: int = 2) -> bool:
     """Replie automatiquement les anciennes lignes de « Données Loys » dans un
-    groupe Google Sheets dépliable (+) pour arriver directement sur la semaine
-    dernière + la semaine en cours + les séances à venir, sans jamais casser les
+    groupe Google Sheets dépliable (+) pour arriver directement sur les 2 derniers
+    jours + aujourd'hui + les séances programmées à venir, sans jamais casser les
     formules BYROW/SUMIFS en ligne 2. Idempotent (ne fait rien si déjà à jour)."""
     rows = rows if rows is not None else get_rows(fresh=True)
     today = aujourdhui()
-    cutoff_iso = (today - datetime.timedelta(days=today.weekday()) - datetime.timedelta(days=7)).isoformat()
+    cutoff_iso = (today - datetime.timedelta(days=jours_visibles_passes)).isoformat()
     cutoff_idx = find_row(rows, cutoff_iso)
     if cutoff_idx is None or cutoff_idx <= 2:
         return False
