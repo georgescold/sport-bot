@@ -65,7 +65,17 @@ DISCORD_BOT_TOKEN  = os.environ["DISCORD_BOT_TOKEN"]
 DISCORD_CHANNEL_ID = int(os.environ["DISCORD_CHANNEL_ID"])
 DISCORD_USER_ID    = int(os.environ["DISCORD_USER_ID"])
 SPREADSHEET_ID     = os.environ["SPREADSHEET_ID"]
-SHEET_NAME         = "Données Loys"  # NE JAMAIS écrire dans "Données Nico"
+SHEET_NAME         = "Données Loys"  # NE JAMAIS toucher à "Données Nico" (ni données, ni mise en forme, ni repli)
+FORBIDDEN_SHEETS   = frozenset({"données nico", "donnees nico", "données solène", "donnees solene"})
+
+
+def _assert_sheet_allowed(sheet_title: str) -> None:
+    """Verrou absolu : interdit toute lecture/écriture/mise en forme sur Données Nico ou Données Solène."""
+    if (sheet_title or "").strip().lower() in FORBIDDEN_SHEETS:
+        raise PermissionError(f"Accès interdit à l'onglet protégé : {sheet_title!r}")
+
+
+_assert_sheet_allowed(SHEET_NAME)
 SA_JSON            = os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]
 
 # Déclenchement immédiat (API trigger) de la routine cloud Claude Code pour
@@ -361,6 +371,7 @@ def write_cell(row, col, val, parse: bool = False):
     (Km_semaine / 7j / mois / annuel) sous-compteraient silencieusement.
     Laisser parse=False pour tout texte libre : un ressenti ou une séance
     commençant par « = » serait sinon interprété comme une formule."""
+    _assert_sheet_allowed(SHEET_NAME)
     sheets_svc().spreadsheets().values().update(
         spreadsheetId=SPREADSHEET_ID,
         range=f"'{SHEET_NAME}'!{chr(65+col)}{row+1}",
@@ -3546,7 +3557,9 @@ def replier_anciennes_lignes(rows=None, jours_visibles_passes: int = 2) -> bool:
     """Replie automatiquement les anciennes lignes de « Données Loys » dans un
     groupe Google Sheets dépliable (+) pour arriver directement sur J-2 + aujourd'hui
     + les séances programmées à venir, sans jamais casser les formules BYROW/SUMIFS
-    en ligne 2. Idempotent (ne fait rien si déjà à jour)."""
+    en ligne 2. Idempotent (ne fait rien si déjà à jour).
+    VERROU : agit EXCLUSIVEMENT sur Données Loys, jamais sur Données Nico."""
+    _assert_sheet_allowed(SHEET_NAME)
     rows = rows if rows is not None else get_rows(fresh=True)
     today = aujourdhui()
     cutoff_iso = (today - datetime.timedelta(days=jours_visibles_passes)).isoformat()

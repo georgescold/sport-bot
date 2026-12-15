@@ -25,6 +25,16 @@ from googleapiclient.discovery import build
 # ──────────────────────────────────────────────
 SPREADSHEET_ID       = "1jCijlZVgIGK-8TCbM9zwv7c3F4BSsMZNlTHV_iMzFPM"
 SHEET_NAME           = "Données Loys"
+FORBIDDEN_SHEETS     = frozenset({"données nico", "donnees nico", "données solène", "donnees solene"})
+
+
+def assert_sheet_allowed(sheet_title: str) -> None:
+    """Verrou absolu : interdit toute écriture ou modification sur Données Nico / Données Solène."""
+    if (sheet_title or "").strip().lower() in FORBIDDEN_SHEETS:
+        raise PermissionError(f"Accès interdit à l'onglet protégé : {sheet_title!r}")
+
+
+assert_sheet_allowed(SHEET_NAME)
 
 def _lire_env_local(nom: str) -> str:
     val = os.environ.get(nom, "").strip()
@@ -217,6 +227,7 @@ def update_cell(service, row_index: int, col_index: int, value: str, parse: bool
     dépendent les formules d'agrégat I..L : SUMIFS ignore le texte.
     parse=False pour le texte libre (une valeur commençant par « = » serait
     sinon interprétée comme une formule)."""
+    assert_sheet_allowed(SHEET_NAME)
     col_letter = chr(ord("A") + col_index)
     sheet_row  = row_index + 1
     cell_range = f"'{SHEET_NAME}'!{col_letter}{sheet_row}"
