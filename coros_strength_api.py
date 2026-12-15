@@ -746,7 +746,7 @@ def schedule_library_workout(workout_id: str, date_iso: str) -> dict:
 
 
 def schedule_custom_strength_workout(name: str, programme_text: str, date_iso: str) -> dict:
-    """Parse un programme texte libre Discord (IA Gemini 3.8 Flash prioritaire, puis parseur
+    """Parse un programme texte libre Discord (IA Gemini 4 Neon HIGH prioritaire, puis parseur
     regex amélioré en secours), le traduit en exercices COROS exacts et le planifie
     directement sur le calendrier COROS à `date_iso` (sans écraser la course)."""
     catalog = load_strength_catalog()

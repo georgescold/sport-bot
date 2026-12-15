@@ -51,7 +51,7 @@ except Exception as _e:                      # pragma: no cover
     print(f"⚠️ Module coros_strength_api indisponible : {_e}")
 
 try:
-    import gemini_assistant                  # traitement instantané !claude / !gemini (Gemini 3.8 Flash)
+    import gemini_assistant                  # traitement instantané !claude / !gemini (Gemini 4 Neon HIGH)
 except Exception as _e:                      # pragma: no cover
     gemini_assistant = None
     print(f"⚠️ Module gemini_assistant indisponible : {_e}")
@@ -3263,8 +3263,8 @@ def next_routine_run() -> datetime.datetime:
 
 @bot.command(name="claude", aliases=["gemini", "ia"])
 async def cmd_claude(ctx, *, request: str = ""):
-    """!claude / !gemini / !ia <demande> → traitement instantané via Gemini 3.8 Flash
-    (ou file Commandes en repli si GEMINI_API_KEY absente)."""
+    """!claude / !gemini / !ia <demande> → traitement instantané via Gemini 4 Neon (HIGH)
+    (ou file Commandes en repli si GEMINI_API_KEY absente ou crédits AI Studio épuisés)."""
     salon = salon_de(ctx)
     if salon is None: return
     if salon == "enzo":
@@ -3278,10 +3278,11 @@ async def cmd_claude(ctx, *, request: str = ""):
             "Ex: `!claude la séance du 10 juin était un footing 45min`"
         )
         return
+    gemini_fallback_note = ""
     if gemini_assistant and gemini_assistant.est_configure():
         async with ctx.typing():
             try:
-                rows = await asyncio.to_thread(get_rows)
+                rows = await asyncio.to_thread(get_rows, True)
                 today = aujourdhui()
                 plan = await asyncio.to_thread(gemini_assistant.planifier_modif_loys, request, rows, today)
                 km_col = km_jour_col(rows)
@@ -3313,23 +3314,35 @@ async def cmd_claude(ctx, *, request: str = ""):
                 await ctx.reply(reply[:1950])
                 return
             except Exception as e:
-                await ctx.reply(f"❌ Erreur Gemini : {e}")
-                return
+                if "402" in str(e):
+                    gemini_fallback_note = f"⚠️ _{e}_\n"
+                else:
+                    await ctx.reply(f"❌ Erreur Gemini : {e}")
+                    return
     try:
         ts  = datetime.datetime.now(PARIS).strftime("%Y-%m-%d %H:%M")
-        svc = sheets_svc()
-        svc.spreadsheets().values().append(
-            spreadsheetId=SPREADSHEET_ID,
-            range=f"'{COMMANDS_SHEET}'!A:C",
-            valueInputOption="RAW",
-            insertDataOption="INSERT_ROWS",
-            body={"values": [[ts, request, "pending"]]}
-        ).execute()
-        run = int(next_routine_run().timestamp())
-        await ctx.reply(
-            f"✍️ Demande reçue ! Je la traite au prochain passage de la routine : "
-            f"<t:{run}:t>, soit <t:{run}:R> ⏳"
+        await asyncio.to_thread(
+            lambda: sheets_svc().spreadsheets().values().append(
+                spreadsheetId=SPREADSHEET_ID,
+                range=f"'{COMMANDS_SHEET}'!A:C",
+                valueInputOption="RAW",
+                insertDataOption="INSERT_ROWS",
+                body={"values": [[ts, request, "pending"]]}
+            ).execute()
         )
+        fired, reason = await asyncio.to_thread(
+            fire_claude_routine, f"COMMANDE_IMMEDIATE : {request[:200]}"
+        )
+        if fired:
+            await ctx.reply(
+                f"{gemini_fallback_note}✍️ Demande transmise en secours à la routine cloud (~20–30 s) ⏳"
+            )
+        else:
+            run = int(next_routine_run().timestamp())
+            await ctx.reply(
+                f"{gemini_fallback_note}✍️ Demande reçue ! Je la traite au prochain passage de la routine : "
+                f"<t:{run}:t>, soit <t:{run}:R> ⏳"
+            )
     except Exception as e:
         await ctx.reply(f"❌ Erreur : {e}")
 @bot.event

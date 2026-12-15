@@ -1,17 +1,20 @@
-"""gemini_assistant.py - Traitement instantané de !claude / !gemini / !ia via Gemini 3.8 Flash.
+"""gemini_assistant.py - Assistant IA temps réel via Gemini 4 Neon (thinkingLevel=HIGH).
 
 Remplace l'attente de la routine cloud Claude Code pour les demandes en langage
-naturel sur Discord : lit le contexte du Google Sheet, demande un plan JSON strict
-à `gemini-3.8-flash` (thinkingLevel=LOW, crédits Google AI Ultra via GEMINI_API_KEY),
-puis renvoie les éditions sécurisées et la réponse Discord.
+naturel sur Discord, le parsing intelligent des séances de muscu libres et le
+formatage des séances structurées COROS : lit le contexte du Google Sheet / COROS,
+appelle `gemini-4-neon` (thinkingLevel=HIGH par défaut, configurable via
+GEMINI_MODEL / GEMINI_THINKING_LEVEL), puis renvoie un JSON strict.
 """
 import datetime
 import json
 import os
 import requests
 
-MODELE = "gemini-3.8-flash"
-GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODELE}:generateContent"
+MODELE = os.environ.get("GEMINI_MODEL", "gemini-4-neon").strip() or "gemini-4-neon"
+MODELE_FALLBACK = "gemini-3.8-flash"
+THINKING_LEVEL_DEFAULT = (os.environ.get("GEMINI_THINKING_LEVEL", "HIGH").strip().upper() or "HIGH")
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 # Session HTTP persistante (keep-alive TLS) pour éviter un handshake complet à chaque appel
 _http = requests.Session()
@@ -51,15 +54,16 @@ def _appeler_gemini(
     system_text: str,
     user_text: str,
     schema: dict | None = None,
-    max_tokens: int = 2048,
-    thinking_level: str = "LOW",
+    max_tokens: int = 8192,
+    thinking_level: str | None = None,
 ) -> str:
     cle = os.environ.get("GEMINI_API_KEY", "").strip()
     if not cle:
         raise RuntimeError("GEMINI_API_KEY absente")
+    level = (thinking_level or THINKING_LEVEL_DEFAULT).strip().upper()
     gen_cfg = {
         "maxOutputTokens": max_tokens,
-        "thinkingConfig": {"thinkingLevel": thinking_level},
+        "thinkingConfig": {"thinkingLevel": level},
     }
     if schema is not None:
         gen_cfg["responseMimeType"] = "application/json"
@@ -69,21 +73,35 @@ def _appeler_gemini(
         "contents": [{"role": "user", "parts": [{"text": user_text}]}],
         "generationConfig": gen_cfg,
     }
-    resp = _http.post(
-        GEMINI_URL,
-        headers={"Content-Type": "application/json", "x-goog-api-key": cle},
-        json=corps,
-        timeout=35,
-    )
-    if not resp.ok:
-        raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:200]}")
-    data = resp.json()
-    cand = (data.get("candidates") or [{}])[0]
-    parts = (cand.get("content") or {}).get("parts") or []
-    txt = "".join(p.get("text", "") for p in parts if not p.get("thought") and isinstance(p.get("text"), str)).strip()
-    if not txt:
-        raise RuntimeError(f"Réponse Gemini vide ({cand.get('finishReason')})")
-    return txt
+    models_to_try = [MODELE] + ([MODELE_FALLBACK] if MODELE != MODELE_FALLBACK else [])
+    last_err = ""
+    for model_id in models_to_try:
+        url = f"{GEMINI_API_BASE}/{model_id}:generateContent"
+        resp = _http.post(
+            url,
+            headers={"Content-Type": "application/json", "x-goog-api-key": cle},
+            json=corps,
+            timeout=90,
+        )
+        if resp.status_code == 402:
+            raise RuntimeError(
+                "Crédits prépayés Google AI Studio épuisés (HTTP 402) — recharge sur https://aistudio.google.com/projects"
+            )
+        if not resp.ok:
+            last_err = f"Gemini ({model_id}) HTTP {resp.status_code}: {resp.text[:200]}"
+            if resp.status_code in (404, 429, 500, 502, 503, 504):
+                continue
+            raise RuntimeError(last_err)
+        data = resp.json()
+        cand = (data.get("candidates") or [{}])[0]
+        parts = (cand.get("content") or {}).get("parts") or []
+        txt = "".join(
+            p.get("text", "") for p in parts if not p.get("thought") and isinstance(p.get("text"), str)
+        ).strip()
+        if txt:
+            return txt
+        last_err = f"Réponse Gemini ({model_id}) vide ({cand.get('finishReason')})"
+    raise RuntimeError(last_err or "Erreur Gemini inconnue")
 
 
 def colonnes_protegees(rows: list[list[str]]) -> set[int]:
@@ -132,7 +150,7 @@ def planifier_modif_loys(request: str, rows: list[list[str]], today: datetime.da
         f"EXTRAIT DU PLANNING ({d_min} au {d_max}) :\n" + ("\n".join(lignes_fenetre) or "(aucune ligne)") + "\n\n"
         f"DEMANDE DE LOYS :\n{request}"
     )
-    raw = _appeler_gemini(system, user, schema=SCHEMA_LOYS, max_tokens=2048)
+    raw = _appeler_gemini(system, user, schema=SCHEMA_LOYS, max_tokens=8192, thinking_level=THINKING_LEVEL_DEFAULT)
     plan = json.loads(raw)
     # Double filet sécurité sur les colonnes protégées
     clean_edits = []
@@ -151,7 +169,7 @@ def repondre_coach_enzo(qui: str, demande: str, contexte_recent: str, today: dat
         "Ne promets pas d'avoir modifié son Google Sheet : tu conseilles uniquement."
     )
     user = f"Aujourd'hui : {today.isoformat()}\nAuteur : {qui}\nDemande : {demande}\n\nHistorique récent d'Enzo :\n{contexte_recent}"
-    return _appeler_gemini(system, user, schema=None, max_tokens=1536)
+    return _appeler_gemini(system, user, schema=None, max_tokens=4096, thinking_level=THINKING_LEVEL_DEFAULT)
 
 
 SCHEMA_FORMAT_COROS = {
@@ -209,7 +227,7 @@ def formater_seance_coros(seance_prevue: str, activity: dict) -> dict | None:
         f"DONNÉES BRUTES COROS (JSON) :\n{json.dumps(activity, ensure_ascii=False)}"
     )
     raw = _appeler_gemini(
-        system, user, schema=SCHEMA_FORMAT_COROS, max_tokens=2048, thinking_level="MINIMAL"
+        system, user, schema=SCHEMA_FORMAT_COROS, max_tokens=8192, thinking_level=THINKING_LEVEL_DEFAULT
     )
     data = json.loads(raw)
     summary = "\n".join(l.rstrip() for l in str(data.get("summary") or "").strip().splitlines() if l.strip())
@@ -312,7 +330,7 @@ def parser_programme_muscu(
         f"CATALOGUE COROS (code|nom) :\n" + "\n".join(cat_lines)
     )
     raw = _appeler_gemini(
-        system, user, schema=SCHEMA_MUSCU, max_tokens=2048, thinking_level="MINIMAL"
+        system, user, schema=SCHEMA_MUSCU, max_tokens=8192, thinking_level=THINKING_LEVEL_DEFAULT
     )
     data = json.loads(raw)
 
