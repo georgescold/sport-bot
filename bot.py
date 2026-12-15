@@ -3542,56 +3542,80 @@ async def before_weekly():
 # !seance semaine), donc lue dans son contexte plutôt que séparément. Cf. bloc_note().
 
 
-def replier_anciennes_lignes(rows=None, jours_visibles_passes: int = 2) -> bool:
-    """Replie automatiquement les anciennes lignes de « Données Loys » dans un
-    groupe Google Sheets dépliable (+) pour arriver directement sur les 2 derniers
-    jours + aujourd'hui + les séances programmées à venir, sans jamais casser les
-    formules BYROW/SUMIFS en ligne 2. Idempotent (ne fait rien si déjà à jour)."""
-    rows = rows if rows is not None else get_rows(fresh=True)
+def replier_anciennes_lignes(
+    rows=None,
+    jours_visibles_passes: int = 2,
+    onglets: tuple[str, ...] = (SHEET_NAME, "Données Nico"),
+) -> bool:
+    """Replie automatiquement les anciennes lignes dans un groupe Google Sheets
+    dépliable (+) sur « Données Loys » et « Données Nico » (uniquement mise en
+    forme visuelle : n'écrit JAMAIS aucune valeur de cellule dans « Données Nico »)
+    pour arriver directement sur J-2 + aujourd'hui + les séances à venir, sans
+    jamais casser les formules ARRAYFORMULA/BYROW/SUMIFS en ligne 2. Idempotent."""
     today = aujourdhui()
     cutoff_iso = (today - datetime.timedelta(days=jours_visibles_passes)).isoformat()
-    cutoff_idx = find_row(rows, cutoff_iso)
-    if cutoff_idx is None or cutoff_idx <= 2:
-        return False
 
     svc = sheets_svc()
     meta = svc.spreadsheets().get(
         spreadsheetId=SPREADSHEET_ID,
         fields="sheets(properties(sheetId,title),rowGroups)",
     ).execute()
-    sheet_info = next((s for s in meta.get("sheets", []) if s["properties"]["title"] == SHEET_NAME), None)
-    if not sheet_info:
-        return False
-    sheet_id = sheet_info["properties"]["sheetId"]
-    old_groups = sheet_info.get("rowGroups") or []
+    sheets_by_title = {s["properties"]["title"]: s for s in meta.get("sheets", [])}
 
-    if (len(old_groups) == 1
-            and old_groups[0].get("range", {}).get("startIndex") == 1
-            and old_groups[0].get("range", {}).get("endIndex") == cutoff_idx):
+    # Lit uniquement la colonne A des autres onglets demandés (1 seul batchGet)
+    extra_tabs = [t for t in onglets if t != SHEET_NAME and t in sheets_by_title]
+    dates_by_tab: dict[str, list] = {}
+    if SHEET_NAME in onglets:
+        dates_by_tab[SHEET_NAME] = rows if rows is not None else get_rows(fresh=True)
+    if extra_tabs:
+        vals = batch_get_tabs([f"'{t}'!A:A" for t in extra_tabs])
+        for t, v in zip(extra_tabs, vals):
+            dates_by_tab[t] = v
+
+    reqs = []
+    updated_tabs = []
+    for tab in onglets:
+        sheet_info = sheets_by_title.get(tab)
+        tab_rows = dates_by_tab.get(tab)
+        if not sheet_info or not tab_rows:
+            continue
+        cutoff_idx = find_row(tab_rows, cutoff_iso)
+        if cutoff_idx is None or cutoff_idx <= 2:
+            continue
+        sheet_id = sheet_info["properties"]["sheetId"]
+        old_groups = sheet_info.get("rowGroups") or []
+        if (len(old_groups) == 1
+                and old_groups[0].get("range", {}).get("startIndex") == 1
+                and old_groups[0].get("range", {}).get("endIndex") == cutoff_idx):
+            continue
+        for g in old_groups:
+            reqs.append({"deleteDimensionGroup": {"range": g["range"]}})
+        reqs.append({
+            "addDimensionGroup": {
+                "range": {"sheetId": sheet_id, "dimension": "ROWS", "startIndex": 1, "endIndex": cutoff_idx}
+            }
+        })
+        reqs.append({
+            "updateDimensionProperties": {
+                "range": {"sheetId": sheet_id, "dimension": "ROWS", "startIndex": 1, "endIndex": cutoff_idx},
+                "properties": {"hiddenByUser": True},
+                "fields": "hiddenByUser",
+            }
+        })
+        reqs.append({
+            "updateDimensionProperties": {
+                "range": {"sheetId": sheet_id, "dimension": "ROWS", "startIndex": cutoff_idx, "endIndex": cutoff_idx + 14},
+                "properties": {"hiddenByUser": False},
+                "fields": "hiddenByUser",
+            }
+        })
+        updated_tabs.append(f"{tab} (2..{cutoff_idx})")
+
+    if not reqs:
         return False
 
-    reqs = [{"deleteDimensionGroup": {"range": g["range"]}} for g in old_groups]
-    reqs.append({
-        "addDimensionGroup": {
-            "range": {"sheetId": sheet_id, "dimension": "ROWS", "startIndex": 1, "endIndex": cutoff_idx}
-        }
-    })
-    reqs.append({
-        "updateDimensionProperties": {
-            "range": {"sheetId": sheet_id, "dimension": "ROWS", "startIndex": 1, "endIndex": cutoff_idx},
-            "properties": {"hiddenByUser": True},
-            "fields": "hiddenByUser",
-        }
-    })
-    reqs.append({
-        "updateDimensionProperties": {
-            "range": {"sheetId": sheet_id, "dimension": "ROWS", "startIndex": cutoff_idx, "endIndex": cutoff_idx + 14},
-            "properties": {"hiddenByUser": False},
-            "fields": "hiddenByUser",
-        }
-    })
     svc.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"requests": reqs}).execute()
-    print(f"📂 Données Loys : lignes 2..{cutoff_idx} repliées (visible dès {cutoff_iso})")
+    print(f"📂 Repli automatique : {', '.join(updated_tabs)} → visible dès {cutoff_iso}")
     return True
 
 
