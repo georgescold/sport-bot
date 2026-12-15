@@ -2945,7 +2945,8 @@ _tree_synced = False
 @bot.event
 async def on_ready():
     global _tree_synced
-    print(f"✅ Connecté : {bot.user}")
+    ia_info = gemini_assistant.backend_actif() if gemini_assistant else "indisponible"
+    print(f"✅ Connecté : {bot.user} | IA : {ia_info} | COROS direct : {'actif' if _coros_direct_enabled() else 'inactif'}")
     # on_ready peut être rappelé à chaque reconnexion Gateway → tout doit être idempotent
     if not weekly_summary_task.is_running(): weekly_summary_task.start()
     if not evening_check_task.is_running():  evening_check_task.start()

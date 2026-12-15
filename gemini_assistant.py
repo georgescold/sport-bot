@@ -1,18 +1,27 @@
-"""gemini_assistant.py - Assistant IA temps réel via Gemini 4 Neon (thinkingLevel=HIGH).
+"""gemini_assistant.py - Assistant IA temps réel via Antigravity CLI (`agy`, forfait Google AI Ultra
+0,00 EUR API sur petitpc) ou API Gemini directe (`gemini-4-neon`, thinkingLevel=HIGH).
 
-Remplace l'attente de la routine cloud Claude Code pour les demandes en langage
-naturel sur Discord, le parsing intelligent des séances de muscu libres et le
-formatage des séances structurées COROS : lit le contexte du Google Sheet / COROS,
-appelle `gemini-4-neon` (thinkingLevel=HIGH par défaut, configurable via
-GEMINI_MODEL / GEMINI_THINKING_LEVEL), puis renvoie un JSON strict.
+Backend automatique :
+  - `GEMINI_BACKEND=agy` (ou auto-détection si `agy.exe` est présent sur la machine) :
+    utilise `agy --model gemini-4-neon-high --output-format json --mode plan --disable-slash-commands`
+    en retirant systématiquement toute clé API (`GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+    `GOOGLE_GENAI_USE_VERTEXAI`, `ANTHROPIC_API_KEY`) -> 0,00 EUR API, 100 % forfait Ultra.
+  - `GEMINI_BACKEND=api` (ou fallback si `agy` absent) :
+    appelle l'API HTTP Gemini (`gemini-4-neon`, thinkingLevel=HIGH, repli `gemini-3.8-flash`).
 """
 import datetime
 import json
 import os
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
 import requests
 
 MODELE = os.environ.get("GEMINI_MODEL", "gemini-4-neon").strip() or "gemini-4-neon"
 MODELE_FALLBACK = "gemini-3.8-flash"
+AGY_MODEL = os.environ.get("GEMINI_AGY_MODEL", "gemini-4-neon-high").strip() or "gemini-4-neon-high"
 THINKING_LEVEL_DEFAULT = (os.environ.get("GEMINI_THINKING_LEVEL", "HIGH").strip().upper() or "HIGH")
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
@@ -46,8 +55,159 @@ SCHEMA_LOYS = {
 }
 
 
+def find_agy_bin() -> str | None:
+    """Localise le binaire Antigravity CLI (`agy` / `agy.exe`) s'il est installé."""
+    override = os.environ.get("GEMINI_AGY_BIN", "").strip()
+    if override and os.path.isfile(override):
+        return override
+    found = shutil.which("agy")
+    if found:
+        return found
+    for cand in (
+        pathlib.Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
+        pathlib.Path(r"C:\Users\loysc\AppData\Local\agy\bin\agy.exe"),
+    ):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _use_agy() -> bool:
+    backend = os.environ.get("GEMINI_BACKEND", "auto").strip().lower()
+    if backend == "api":
+        return False
+    if backend == "agy":
+        return find_agy_bin() is not None
+    return find_agy_bin() is not None
+
+
+def backend_actif() -> str:
+    if _use_agy():
+        return f"agy ({AGY_MODEL}, forfait Ultra)"
+    if os.environ.get("GEMINI_API_KEY", "").strip():
+        return f"api ({MODELE}, {THINKING_LEVEL_DEFAULT})"
+    return "aucun"
+
+
 def est_configure() -> bool:
+    if _use_agy():
+        return True
+    if os.environ.get("GEMINI_BACKEND", "auto").strip().lower() == "agy":
+        return False
     return bool(os.environ.get("GEMINI_API_KEY", "").strip())
+
+
+def _clean_agy_env() -> dict[str, str]:
+    """Garantie 0,00 EUR API : retire toute clé API payante du sous-processus `agy`."""
+    env = os.environ.copy()
+    for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "ANTHROPIC_API_KEY"):
+        env.pop(k, None)
+    return env
+
+
+def _extract_agy_output(raw_stdout: str, expect_json: bool) -> str:
+    txt = (raw_stdout or "").strip()
+    if not txt:
+        raise RuntimeError("Sortie agy vide")
+    try:
+        outer = json.loads(txt)
+        if isinstance(outer, dict):
+            if str(outer.get("status", "")).upper() == "ERROR":
+                raise RuntimeError(f"agy: {outer.get('error') or 'erreur inconnue'}")
+            for key in ("response", "result", "text", "content", "output"):
+                val = outer.get(key)
+                if isinstance(val, str) and val.strip():
+                    txt = val.strip()
+                    break
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
+    if not expect_json:
+        return txt
+
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt)
+        txt = re.sub(r"\s*```$", "", txt)
+    txt_clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", txt).strip()
+    try:
+        obj = json.loads(txt_clean)
+        if isinstance(obj, dict):
+            return json.dumps(obj, ensure_ascii=False)
+    except Exception:
+        pass
+    start = txt_clean.find("{")
+    end = txt_clean.rfind("}")
+    if start != -1 and end > start:
+        cand = txt_clean[start : end + 1]
+        obj = json.loads(cand)
+        if isinstance(obj, dict):
+            return json.dumps(obj, ensure_ascii=False)
+    raise RuntimeError(f"JSON introuvable dans la sortie agy: {txt_clean[:250]}")
+
+
+def _appeler_agy(
+    system_text: str,
+    user_text: str,
+    schema: dict | None = None,
+    timeout_s: int = 150,
+) -> str:
+    """Exécute un appel one-shot via Antigravity CLI (`agy`) sur le forfait Google AI Ultra.
+    Passe le prompt via stdin (évite WinError 206 sur Windows pour les longs prompts)."""
+    agy_bin = find_agy_bin()
+    if not agy_bin:
+        raise RuntimeError("Binaire Antigravity CLI (agy) introuvable")
+
+    prompt = f"{system_text}\n\n{user_text}"
+    if schema is not None:
+        prompt += (
+            "\n\n=== FORMAT DE SORTIE OBLIGATOIRE ===\n"
+            "Réponds UNIQUEMENT par un objet JSON brut valide (aucun texte avant ou après, "
+            "aucun bloc markdown ```json) respectant strictement ce schéma JSON :\n"
+            + json.dumps(schema, ensure_ascii=False)
+        )
+
+    schema_file = None
+    try:
+        cmd = [
+            agy_bin,
+            "--model", AGY_MODEL,
+            "--output-format", "json",
+            "--mode", "plan",
+            "--disable-slash-commands",
+            "--print-timeout", f"{max(30, timeout_s - 10)}s",
+        ]
+        if schema is not None:
+            fd, schema_file = tempfile.mkstemp(prefix="sportbot_schema_", suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(schema, fh, ensure_ascii=False)
+            cmd.extend(["--json-schema", schema_file])
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        r = subprocess.run(
+            cmd,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            env=_clean_agy_env(),
+            cwd=tempfile.gettempdir(),
+            creationflags=creationflags,
+        )
+        out = (r.stdout or "").strip()
+        err = (r.stderr or "").strip()
+        if r.returncode != 0:
+            raise RuntimeError(f"agy rc={r.returncode}: {(err or out)[-400:]}")
+        return _extract_agy_output(out, expect_json=(schema is not None))
+    finally:
+        if schema_file:
+            try:
+                os.remove(schema_file)
+            except OSError:
+                pass
 
 
 def _appeler_gemini(
@@ -57,9 +217,11 @@ def _appeler_gemini(
     max_tokens: int = 8192,
     thinking_level: str | None = None,
 ) -> str:
+    if _use_agy():
+        return _appeler_agy(system_text, user_text, schema=schema)
     cle = os.environ.get("GEMINI_API_KEY", "").strip()
     if not cle:
-        raise RuntimeError("GEMINI_API_KEY absente")
+        raise RuntimeError("GEMINI_API_KEY absente et Antigravity CLI (agy) indisponible")
     level = (thinking_level or THINKING_LEVEL_DEFAULT).strip().upper()
     gen_cfg = {
         "maxOutputTokens": max_tokens,
