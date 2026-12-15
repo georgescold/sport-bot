@@ -20,9 +20,16 @@ import os
 import re
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+import threading
 
 import requests
+
+try:
+    import gemini_assistant
+except Exception:
+    gemini_assistant = None
 
 REGION_URLS = {
     "eu": "https://teameuapi.coros.com",
@@ -32,12 +39,17 @@ REGION_URLS = {
 I18N_FR_URL = "https://static.coros.com/locale/coros-traininghub-v2/fr-FR.prod.js"
 I18N_EN_URL = "https://static.coros.com/locale/coros-traininghub-v2/en-US.prod.js"
 
-# Cache mémoire (process Railway always-on)
+# Session HTTP persistante (keep-alive TLS) & caches mémoire (process Railway always-on)
+_http = requests.Session()
+_auth_lock = threading.Lock()
 _auth_cache: dict | None = None
 _catalog_cache: list[dict] | None = None
 _catalog_loaded_at: float = 0.0
+_library_cache: list[dict] | None = None
+_library_loaded_at: float = 0.0
 _i18n_cache: tuple[dict[str, str], dict[str, str]] | None = None
 _CATALOG_TTL = 24 * 3600
+_LIBRARY_TTL = 10 * 60
 
 
 def is_configured() -> bool:
@@ -75,7 +87,7 @@ def login(email: str | None = None, password: str | None = None, region: str | N
         raise ValueError("COROS_EMAIL et COROS_PASSWORD requis")
 
     pwd_md5 = hashlib.md5(password.encode("utf-8")).hexdigest()
-    resp = requests.post(
+    resp = _http.post(
         f"{_base_url(reg)}/account/login",
         json={"account": email, "accountType": 2, "pwd": pwd_md5},
         headers={"Content-Type": "application/json"},
@@ -99,7 +111,10 @@ def get_auth(force_refresh: bool = False) -> dict:
     global _auth_cache
     if not force_refresh and _auth_cache and (time.time() - _auth_cache["timestamp"] < 6 * 3600):
         return _auth_cache
-    return login()
+    with _auth_lock:
+        if not force_refresh and _auth_cache and (time.time() - _auth_cache["timestamp"] < 6 * 3600):
+            return _auth_cache
+        return login()
 
 
 def _headers(auth: dict) -> dict:
@@ -113,7 +128,7 @@ def _headers(auth: dict) -> dict:
 def _request(method: str, path: str, *, params: dict | None = None, json_body=None, retry_auth: bool = True) -> dict:
     auth = get_auth()
     url = f"{_base_url(auth['region'])}{path}"
-    resp = requests.request(
+    resp = _http.request(
         method, url, params=params, json=json_body, headers=_headers(auth), timeout=20
     )
     if resp.status_code == 401 and retry_auth:
@@ -137,7 +152,7 @@ def _fetch_i18n_maps() -> tuple[dict[str, str], dict[str, str]]:
 
     def _load(url: str, prefix: str) -> dict[str, str]:
         try:
-            r = requests.get(url, timeout=15)
+            r = _http.get(url, timeout=15)
             r.raise_for_status()
             txt = re.sub(rf"^window\.{prefix}\s*=\s*", "", r.text.strip()).rstrip("; \n\r")
             return json.loads(txt)
@@ -145,8 +160,26 @@ def _fetch_i18n_maps() -> tuple[dict[str, str], dict[str, str]]:
             print(f"⚠️ COROS i18n ({prefix}) indisponible : {e}")
             return {}
 
-    _i18n_cache = (_load(I18N_FR_URL, "fr_FR"), _load(I18N_EN_URL, "en_US"))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_fr = pool.submit(_load, I18N_FR_URL, "fr_FR")
+        f_en = pool.submit(_load, I18N_EN_URL, "en_US")
+        _i18n_cache = (f_fr.result(), f_en.result())
     return _i18n_cache
+
+
+def warmup() -> None:
+    """Pré-chauffe auth + catalogue exercices + bibliothèque muscu en tâche de fond au démarrage."""
+    if not is_configured():
+        return
+    try:
+        get_auth()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_cat = pool.submit(load_strength_catalog)
+            f_lib = pool.submit(list_strength_library, True)
+            f_cat.result()
+            f_lib.result()
+    except Exception as e:
+        print(f"⚠️ Warmup COROS direct ignoré : {e}")
 
 
 def load_strength_catalog(force: bool = False) -> list[dict]:
@@ -193,18 +226,19 @@ FR_SYNONYMS: list[tuple[tuple[str, ...], str]] = [
     (("developpe militaire", "presse militaire", "militaire epaules", "military press", "overhead press"), "T1288"),
     (("fentes sautees", "fente sautee", "jumping lunge"), "T1136"),
     (("fentes", "fente", "lunge", "lunges"), "T1064"),
-    (("squat kettlebell", "squat kettle", "goblet squat", "squat goblet", "squat gobelet"), "T1301"),
+    (("squat kettlebell", "squat ketlebell", "squat kettle", "kettlebell squat", "goblet squat", "squat goblet", "squat gobelet"), "T1301"),
     (("front squat", "squat avant"), "T1282"),
     (("squat barre", "back squat", "power squat"), "T1117"),
     (("squat", "squats"), "T1061"),
-    (("souleve de terre roumain", "sdt roumain", "romanian deadlift", "rdl"), "T1287"),
-    (("souleve de terre une jambe", "sdt une jambe", "single leg deadlift"), "T1187"),
-    (("souleve de terre", "sdt", "deadlift", "deadlifts"), "T1067"),
-    (("hip thrust", "poussee des hanches", "poussee de hanches"), "T1289"),
+    (("souleve de terre roumain", "souleve terre roumain", "semi souleve de terre", "semi souleve terre", "sdt roumain", "romanian deadlift", "rdl"), "T1287"),
+    (("souleve de terre une jambe", "souleve terre une jambe", "sdt une jambe", "single leg deadlift"), "T1187"),
+    (("souleve de terre", "souleve terre", "sdt", "deadlift", "deadlifts"), "T1067"),
+    (("hip thrust", "hip trust", "poussee des hanches", "poussee de hanches"), "T1289"),
     (("pont fessier", "pont fessiers", "glute bridge", "pont hip"), "T1132"),
     (("mollets assis", "mollet assis", "seated calf"), "T1313"),
     (("mollets une jambe", "mollet une jambe", "single leg calf"), "T1275"),
     (("mollets", "mollet", "extension mollet", "extensions mollets", "calf raise"), "T1070"),
+    (("obliques elastique", "oblique elastique", "elastiques obliques", "elastique oblique", "rotation elastique", "rotations elastique", "rotation cable", "woodchop", "wood chop"), "T1354"),
     (("gainage oblique", "gainage obliques", "gainage lateral", "planche laterale", "side plank", "obliques", "oblique"), "T1185"),
     (("planche", "gainage", "plank", "planks"), "T1010"),
     (("curl marteau", "marteau", "hammer curl"), "T1308"),
@@ -217,7 +251,7 @@ FR_SYNONYMS: list[tuple[tuple[str, ...], str]] = [
     (("crunch velo", "bicycle crunch"), "T1076"),
     (("crunch", "crunchs", "crunches", "abdos", "abdo"), "T1149"),
     (("sit up", "sit ups"), "T1006"),
-    (("releve de jambes", "releve de jambe", "releves de jambes", "leg raise", "leg raises"), "T1034"),
+    (("releve de jambes", "releve de jambe", "releves de jambes", "renvoi de jambe", "renvoie de jambe", "renvoi de jambes", "renvoie de jambes", "leg raise", "leg raises"), "T1034"),
     (("superman", "extension lombaires", "extensions lombaires", "lombaires", "back extension"), "T1057"),
     (("bird dog", "chien oiseau"), "T1150"),
     (("burpees", "burpee"), "T1007"),
@@ -254,43 +288,50 @@ def resolve_exercise(query: str, catalog: list[dict]) -> dict | None:
             return e
 
     # 4) Sous-chaîne / score de similarité sur le catalogue complet (FR + EN)
+    # Retire les mots génériques d'équipement qui créent des faux matchs (ex: "avec poids" → "Squats sautés avec poids")
+    qn_fuzzy = re.sub(
+        r"\b(?:avec\s+poids|sur\s+tapis|avec\s+halteres?|avec\s+barre|unilateral|dynamique|entre\s+chaque\s+rep|droit\s+puis\s+gauche|droit\s+et\s+gauche)\b",
+        " ",
+        qn,
+    )
+    qn_fuzzy = re.sub(r"\s+", " ", qn_fuzzy).strip() or qn
     best, best_score = None, 0.0
-    q_tokens = set(qn.split())
+    q_tokens = set(qn_fuzzy.split())
     for e in catalog:
         for cand in (e["_fr_norm"], e["_en_norm"]):
             if not cand:
                 continue
-            if qn in cand or cand in qn:
-                score = 0.85 + 0.1 * (min(len(qn), len(cand)) / max(len(qn), len(cand)))
+            if qn_fuzzy in cand or cand in qn_fuzzy:
+                score = 0.85 + 0.1 * (min(len(qn_fuzzy), len(cand)) / max(len(qn_fuzzy), len(cand)))
             else:
                 c_tokens = set(cand.split())
                 overlap = len(q_tokens & c_tokens) / max(1, len(q_tokens | c_tokens))
-                seq = difflib.SequenceMatcher(None, qn, cand).ratio()
+                seq = difflib.SequenceMatcher(None, qn_fuzzy, cand).ratio()
                 score = max(overlap, seq)
             if score > best_score:
                 best_score, best = score, e
 
-    return best if best_score >= 0.58 else None
+    return best if best_score >= 0.62 else None
 
 
 # ── PARSEUR DE PROGRAMME TEXTE LIBRE (FORMAT DISCORD DE LOYS) ─────────────────
 
 def _parse_seconds(txt: str) -> int | None:
-    """Convertit '1\'30', '1min30', '3\'', '45s', '90sec', '2min' en secondes."""
+    """Convertit '1\'30', '1min30', '3\'', '45s', '45 secondes', '90sec', '2min' en secondes."""
     s = (txt or "").strip().lower().replace("’", "'").replace("″", '"')
-    m = re.search(r"(\d+)\s*(?:min|mn|m|')\s*(\d{1,2})(?:\s*(?:sec|s|\"))?(?!\w)", s)
+    m = re.search(r"(\d+)\s*(?:min(?:utes?)?|mn|m|')\s*(\d{1,2})(?:\s*(?:secondes?|sec|s|\"))?(?!\w)", s)
     if m:
         return int(m.group(1)) * 60 + int(m.group(2))
-    m = re.search(r"(\d+)\s*(?:(?:min|mn)\b|')", s)
+    m = re.search(r"(\d+)\s*(?:(?:min(?:utes?)?|mn)\b|')", s)
     if m:
         return int(m.group(1)) * 60
-    m = re.search(r"(\d+)\s*(?:(?:sec|s)\b|\")", s)
+    m = re.search(r"(\d+)\s*(?:(?:secondes?|sec|s)\b|\")", s)
     if m:
         return int(m.group(1))
     return None
 
 
-_DUR_TOKEN = r"(?:\d+\s*(?:min|mn|m|')\s*\d{1,2}(?!\w)|\d+\s*(?:(?:min|mn)\b|')|\d+\s*(?:(?:sec|s)\b|\"))"
+_DUR_TOKEN = r"(?:\d+\s*(?:min(?:utes?)?|mn|m|')\s*\d{1,2}(?!\w)|\d+\s*(?:(?:min(?:utes?)?|mn)\b|')|\d+\s*(?:(?:secondes?|sec|s)\b|\"))"
 
 
 def _default_rest(code: str) -> int:
@@ -299,6 +340,49 @@ def _default_rest(code: str) -> int:
     if code in _DURATION_CODES:
         return 45
     return 60
+
+
+def _split_compound_chunk(chunk: str) -> list[str]:
+    """Découpe une ligne contenant deux exercices distincts (ex: 'crunch 4x20 + renvoie de jambe'
+    ou 'Gainage planche 3x1min - 45s obliques (récup 40s)' ou 'Gainage planche 1' / obliques 45s x3')."""
+    # 1) Séparateur explicite '+' entre deux exercices
+    if "+" in chunk:
+        parts = [p.strip(" •-*·\t") for p in chunk.split("+") if p.strip()]
+        if len(parts) >= 2:
+            # Si la 1re partie porte un schéma NxM et la 2e non, propage le nombre de séries
+            m_sets = re.search(r"(\d+)\s*[x×]\s*\d+", parts[0], flags=re.IGNORECASE)
+            if m_sets:
+                s_n = m_sets.group(1)
+                for idx in range(1, len(parts)):
+                    if not re.search(r"\d+\s*[x×]", parts[idx], flags=re.IGNORECASE):
+                        parts[idx] = f"{parts[idx]} {s_n}x15"
+            return parts
+
+    # 2) Ligne mixte planche + obliques (très fréquente chez Loys)
+    low = _norm(chunk)
+    if "planche" in low and ("oblique" in low or "lateral" in low):
+        # Extrait récup globale et nombre de séries partagé
+        m_rest = re.search(r"\(([^)]*(?:r[ée]cup|repos|\d)[^)]*)\)", chunk, flags=re.IGNORECASE)
+        rest_suffix = f" ({m_rest.group(1)})" if m_rest else ""
+        base = chunk[:m_rest.start()] + chunk[m_rest.end():] if m_rest else chunk
+        m_shared_x = re.search(r"(?:^|\s)[x×]\s*(\d+)\b", base, flags=re.IGNORECASE)
+        m_lead_sets = re.search(r"(\d+)\s*[x×]\s*" + _DUR_TOKEN, base, flags=re.IGNORECASE)
+        shared_sets = int(m_lead_sets.group(1)) if m_lead_sets else (int(m_shared_x.group(1)) if m_shared_x else 3)
+        base_no_x = re.sub(r"(?:^|\s)[x×]\s*\d+\b", " ", base, flags=re.IGNORECASE).strip() if m_shared_x else base
+        sep_m = re.search(r"\s*[-/]\s*(?=[^-/]*(?:oblique|lat[ée]ral))", base_no_x, flags=re.IGNORECASE)
+        if sep_m:
+            p1 = base_no_x[:sep_m.start()].strip()
+            p2 = base_no_x[sep_m.end():].strip()
+            if p1 and p2:
+                if not re.search(r"\d+\s*[x×]", p1, flags=re.IGNORECASE):
+                    m_d1 = re.search(_DUR_TOKEN, p1, flags=re.IGNORECASE)
+                    p1 = f"Planche {shared_sets}x{m_d1.group(0)}" if m_d1 else f"Planche {shared_sets}x1'"
+                if not re.search(r"\d+\s*[x×]", p2, flags=re.IGNORECASE):
+                    m_d2 = re.search(_DUR_TOKEN, p2, flags=re.IGNORECASE)
+                    p2 = f"Gainage latéral {shared_sets}x{m_d2.group(0)}" if m_d2 else f"Gainage latéral {shared_sets}x45s"
+                return [p1 + rest_suffix, p2 + rest_suffix]
+
+    return [chunk]
 
 
 def parse_programme_text(programme: str, catalog: list[dict], fallback_nom: str = "") -> tuple[list[dict], list[str]]:
@@ -313,9 +397,11 @@ def parse_programme_text(programme: str, catalog: list[dict], fallback_nom: str 
     chunks: list[str] = []
     for line in raw_lines:
         if len(raw_lines) <= 2 and "," in line and len(line) > 35:
-            chunks.extend(p.strip(" •-*·\t") for p in line.split(",") if p.strip())
+            sub_lines = [p.strip(" •-*·\t") for p in line.split(",") if p.strip()]
         else:
-            chunks.append(line)
+            sub_lines = [line]
+        for sub in sub_lines:
+            chunks.extend(_split_compound_chunk(sub))
 
     exercises: list[dict] = []
     unmatched: list[str] = []
@@ -363,7 +449,7 @@ def parse_programme_text(programme: str, catalog: list[dict], fallback_nom: str 
             except ValueError:
                 pass
 
-        # 3) Extrait séries × durée OU séries × reps OU durée seule OU "x15"
+        # 3) Extrait séries × durée OU séries × reps OU durée seule OU "x4" / "x15"
         sets = None
         target_type = None
         target_value = None
@@ -387,14 +473,18 @@ def parse_programme_text(programme: str, catalog: list[dict], fallback_nom: str 
                 target_value = int(m_sr.group(3) or m_sr.group(2))
                 work = (work[:m_sr.start()] + " " + work[m_sr.end():]).strip()
 
-        # Pattern C : x15 (3 séries par défaut)
+        # Pattern C : x4 (<=6 = nb séries, ex: 'fentes unilatéral x4') ou x15 (>6 = nb reps)
         if target_type is None:
             m_xr = re.search(r"(?:^|\s)[x×]\s*(\d+)\b", work, flags=re.IGNORECASE)
             if m_xr:
-                sets = 3
-                target_type = 3
-                target_value = int(m_xr.group(1))
+                n_val = int(m_xr.group(1))
                 work = (work[:m_xr.start()] + " " + work[m_xr.end():]).strip()
+                if n_val <= 6:
+                    sets = n_val
+                else:
+                    sets = 3
+                    target_type = 3
+                    target_value = n_val
 
         # Pattern D : durée seule (ex: "Gainage 1min30")
         if target_type is None:
@@ -402,14 +492,14 @@ def parse_programme_text(programme: str, catalog: list[dict], fallback_nom: str 
             if m_dur:
                 dur = _parse_seconds(m_dur.group(1))
                 if dur:
-                    sets = 3
+                    sets = sets or 3
                     target_type = 2
                     target_value = dur
                     work = (work[:m_dur.start()] + " " + work[m_dur.end():]).strip()
 
         # Nettoie les qualificatifs courants qui n'aident pas le matching catalogue
         work_clean = re.sub(
-            r"\b(?:par\s+jambe|par\s+c[oô]t[ée]|chaque\s+c[oô]t[ée]|de\s+chaque\s+c[oô]t[ée]|au\s+poids\s+du\s+corps|pdc)\b",
+            r"\b(?:par\s+jambe|par\s+c[oô]t[ée]|chaque\s+c[oô]t[ée]|de\s+chaque\s+c[oô]t[ée]|au\s+poids\s+du\s+corps|pdc|reps?|rep)\b",
             " ",
             work,
             flags=re.IGNORECASE,
@@ -558,7 +648,7 @@ def _fetch_schedule_day(happen_day: str) -> dict:
     return body.get("data") or {}
 
 
-def _post_schedule_inline(program: dict, date_iso: str) -> dict:
+def _post_schedule_inline(program: dict, date_iso: str, verify: bool = False) -> dict:
     """Planifie un entraînement inline à date_iso SANS JAMAIS toucher les autres
     séances déjà planifiées ce jour-là (multi-activité safe : calcule maxIdInPlan + 1
     et sortNoInSchedule = nb_seances_du_jour + 1)."""
@@ -592,42 +682,51 @@ def _post_schedule_inline(program: dict, date_iso: str) -> dict:
     res = {
         "happen_day": happen_day,
         "id_in_plan": str(id_in_plan),
-        "plan_id": "",
+        "plan_id": str(pre_data.get("id", "")),
         "plan_program_id": "",
         "entity_id": "",
         "existing_same_day_count": len(existing_same_day),
     }
-    try:
-        post_data = _fetch_schedule_day(happen_day)
-        for ent in (post_data.get("entities") or []):
-            if str(ent.get("idInPlan", "")) == str(id_in_plan):
-                res["plan_id"] = str(post_data.get("id", ""))
-                res["plan_program_id"] = str(ent.get("planProgramId", ""))
-                res["entity_id"] = str(ent.get("id", ""))
-                break
-    except Exception:
-        pass
+    if verify:
+        try:
+            post_data = _fetch_schedule_day(happen_day)
+            for ent in (post_data.get("entities") or []):
+                if str(ent.get("idInPlan", "")) == str(id_in_plan):
+                    res["plan_id"] = str(post_data.get("id", ""))
+                    res["plan_program_id"] = str(ent.get("planProgramId", ""))
+                    res["entity_id"] = str(ent.get("id", ""))
+                    break
+        except Exception:
+            pass
     return res
 
 
-def list_strength_library() -> list[dict]:
-    """Liste les modèles de musculation (sportType=4) dans la bibliothèque COROS."""
+def list_strength_library(force: bool = False) -> list[dict]:
+    """Liste les modèles de musculation (sportType=4) dans la bibliothèque COROS (cache 10 min)."""
+    global _library_cache, _library_loaded_at
+    if not force and _library_cache is not None and (time.monotonic() - _library_loaded_at < _LIBRARY_TTL):
+        return _library_cache
     body = _request(
         "POST", "/training/program/query",
         json_body={"name": "", "supportRestExercise": 1, "startNo": 0, "limitSize": 50, "sportType": 4},
     )
     items = body.get("data") or []
-    return [
+    res = [
         {"workout_id": str(w.get("id", "")), "nom": str(w.get("name", "")).strip(), "sport": "Strength", "_raw": w}
         for w in items if w.get("id") and w.get("name")
     ]
+    _library_cache = res
+    _library_loaded_at = time.monotonic()
+    return res
 
 
 def save_strength_workout_template(name: str, exercises: list[dict], catalog: list[dict] | None = None) -> str:
     """Enregistre un modèle de musculation réutilisable dans la bibliothèque COROS."""
+    global _library_loaded_at
     cat = catalog if catalog is not None else load_strength_catalog()
     payload = build_strength_program_payload(name, exercises, cat)
     body = _request("POST", "/training/program/add", json_body=payload)
+    _library_loaded_at = 0.0
     data = body.get("data")
     if isinstance(data, dict):
         return str(data.get("id") or "")
@@ -639,15 +738,32 @@ def schedule_library_workout(workout_id: str, date_iso: str) -> dict:
     lib = list_strength_library()
     found = next((w["_raw"] for w in lib if w["workout_id"] == str(workout_id)), None)
     if not found:
+        lib = list_strength_library(force=True)
+        found = next((w["_raw"] for w in lib if w["workout_id"] == str(workout_id)), None)
+    if not found:
         raise ValueError(f"Modèle COROS {workout_id} introuvable dans la bibliothèque")
     return _post_schedule_inline(found, date_iso)
 
 
 def schedule_custom_strength_workout(name: str, programme_text: str, date_iso: str) -> dict:
-    """Parse un programme texte libre Discord, le traduit en exercices COROS, et le
-    planifie directement sur le calendrier COROS à `date_iso` (sans écraser la course)."""
+    """Parse un programme texte libre Discord (IA Gemini 3.8 Flash prioritaire, puis parseur
+    regex amélioré en secours), le traduit en exercices COROS exacts et le planifie
+    directement sur le calendrier COROS à `date_iso` (sans écraser la course)."""
     catalog = load_strength_catalog()
-    exercises, unmatched = parse_programme_text(programme_text, catalog, fallback_nom=name)
+    exercises: list[dict] = []
+    unmatched: list[str] = []
+
+    if gemini_assistant and gemini_assistant.est_configure():
+        try:
+            parsed_ai = gemini_assistant.parser_programme_muscu(name, programme_text, catalog)
+            if parsed_ai and parsed_ai[0]:
+                exercises, unmatched = parsed_ai
+        except Exception as e:
+            print(f"⚠️ Parseur IA muscu ignoré (repli regex) : {e}")
+
+    if not exercises:
+        exercises, unmatched = parse_programme_text(programme_text, catalog, fallback_nom=name)
+
     if not exercises:
         raise ValueError(
             "Aucun exercice reconnu dans le programme (essaie ex: 'Gainage 3x1'30, DC 4x10, Tractions 3x8, Fentes 4x10')."

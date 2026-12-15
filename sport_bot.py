@@ -2,7 +2,7 @@
 sport_bot.py - Outils de la routine cloud
 -----------------------------------------
 MODE --reminder      → envoie le rappel de séance Discord (DÉPRÉCIÉ : le rappel est
-                       désormais planifié à 8h00 par bot.py, tâche morning_reminder_task.
+                       désormais planifié à 2h00 par bot.py, tâche morning_reminder_task.
                        Ne plus appeler depuis la routine cloud → sinon double envoi.
                        Conservé pour un envoi manuel ponctuel.)
 
@@ -62,9 +62,16 @@ JOURS_FR = {
 }
 
 # ──────────────────────────────────────────────
-# GOOGLE SHEETS
+# GOOGLE SHEETS (CLIENT MIS EN CACHE POUR ÉVITER REBUILD + OAUTH2 À CHAQUE APPEL)
 # ──────────────────────────────────────────────
+_sheets_svc_cache = None
+_http = requests.Session()
+
+
 def get_sheets_service():
+    global _sheets_svc_cache
+    if _sheets_svc_cache is not None:
+        return _sheets_svc_cache
     creds = service_account.Credentials.from_service_account_file(
         SERVICE_ACCOUNT_FILE,
         scopes=["https://www.googleapis.com/auth/spreadsheets"]
@@ -77,8 +84,10 @@ def get_sheets_service():
         import google_auth_httplib2
         authed_http = google_auth_httplib2.AuthorizedHttp(
             creds, http=httplib2.Http(ca_certs=ca_bundle))
-        return build("sheets", "v4", http=authed_http, cache_discovery=False)
-    return build("sheets", "v4", credentials=creds)
+        _sheets_svc_cache = build("sheets", "v4", http=authed_http, cache_discovery=False)
+    else:
+        _sheets_svc_cache = build("sheets", "v4", credentials=creds, cache_discovery=False)
+    return _sheets_svc_cache
 
 
 def get_all_rows():
@@ -242,10 +251,11 @@ def discord_headers():
 
 
 def send_message(content: str) -> dict:
-    resp = requests.post(
+    resp = _http.post(
         f"{DISCORD_API}/channels/{CHANNEL_ID}/messages",
         headers=discord_headers(),
-        json={"content": content}
+        json={"content": content},
+        timeout=15,
     )
     resp.raise_for_status()
     return resp.json()
@@ -256,10 +266,11 @@ def send_payload(payload: dict, channel_id: str = None) -> dict:
 
     channel_id permet de viser un autre salon que celui de Loys, par exemple
     celui d'Enzo, dont le suivi vit dans enzo.py et dans un autre classeur."""
-    resp = requests.post(
+    resp = _http.post(
         f"{DISCORD_API}/channels/{channel_id or CHANNEL_ID}/messages",
         headers=discord_headers(),
-        json=payload
+        json=payload,
+        timeout=15,
     )
     resp.raise_for_status()
     return resp.json()
@@ -344,13 +355,13 @@ COMMANDS_SHEET = "Commandes"
 
 def ensure_commands_sheet():
     svc   = get_sheets_service()
-    meta  = svc.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()
+    meta  = svc.spreadsheets().get(spreadsheetId=SPREADSHEET_ID, fields="sheets.properties.title").execute()
     titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
     if COMMANDS_SHEET in titles:
         return
     svc.spreadsheets().batchUpdate(
         spreadsheetId=SPREADSHEET_ID,
-        body={"requests": [{"addSheet": {"properties": {"title": COMMANDS_SHEET}}}]}
+        body={"requests": [{"addSheet": {"properties": {"title": COMMANDS_SHEET, "hidden": True}}}]}
     ).execute()
     svc.spreadsheets().values().update(
         spreadsheetId=SPREADSHEET_ID,

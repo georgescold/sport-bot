@@ -13,6 +13,9 @@ import requests
 MODELE = "gemini-3.8-flash"
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODELE}:generateContent"
 
+# Session HTTP persistante (keep-alive TLS) pour éviter un handshake complet à chaque appel
+_http = requests.Session()
+
 SCHEMA_LOYS = {
     "type": "object",
     "properties": {
@@ -44,13 +47,19 @@ def est_configure() -> bool:
     return bool(os.environ.get("GEMINI_API_KEY", "").strip())
 
 
-def _appeler_gemini(system_text: str, user_text: str, schema: dict | None = None, max_tokens: int = 2048) -> str:
+def _appeler_gemini(
+    system_text: str,
+    user_text: str,
+    schema: dict | None = None,
+    max_tokens: int = 2048,
+    thinking_level: str = "LOW",
+) -> str:
     cle = os.environ.get("GEMINI_API_KEY", "").strip()
     if not cle:
         raise RuntimeError("GEMINI_API_KEY absente")
     gen_cfg = {
         "maxOutputTokens": max_tokens,
-        "thinkingConfig": {"thinkingLevel": "LOW"},
+        "thinkingConfig": {"thinkingLevel": thinking_level},
     }
     if schema is not None:
         gen_cfg["responseMimeType"] = "application/json"
@@ -60,7 +69,7 @@ def _appeler_gemini(system_text: str, user_text: str, schema: dict | None = None
         "contents": [{"role": "user", "parts": [{"text": user_text}]}],
         "generationConfig": gen_cfg,
     }
-    resp = requests.post(
+    resp = _http.post(
         GEMINI_URL,
         headers={"Content-Type": "application/json", "x-goog-api-key": cle},
         json=corps,
@@ -199,10 +208,139 @@ def formater_seance_coros(seance_prevue: str, activity: dict) -> dict | None:
         f"SÉANCE PRÉVUE PAR LE COACH NICO :\n{seance_prevue or '(non précisée)'}\n\n"
         f"DONNÉES BRUTES COROS (JSON) :\n{json.dumps(activity, ensure_ascii=False)}"
     )
-    raw = _appeler_gemini(system, user, schema=SCHEMA_FORMAT_COROS, max_tokens=2048)
+    raw = _appeler_gemini(
+        system, user, schema=SCHEMA_FORMAT_COROS, max_tokens=2048, thinking_level="MINIMAL"
+    )
     data = json.loads(raw)
     summary = "\n".join(l.rstrip() for l in str(data.get("summary") or "").strip().splitlines() if l.strip())
     preview = "\n".join(l.rstrip() for l in str(data.get("discord_preview") or "").strip().splitlines() if l.strip())
     if not summary:
         return None
     return {"summary": summary, "discord_preview": preview or summary}
+
+
+SCHEMA_MUSCU = {
+    "type": "object",
+    "properties": {
+        "exercises": {
+            "type": "array",
+            "description": "Liste ordonnée des exercices de musculation mappés sur les codes du catalogue COROS fourni.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Code exact du catalogue COROS (ex: T1010, T1289, T1064)."},
+                    "sets": {"type": "integer", "description": "Nombre de séries (>= 1)."},
+                    "target_type": {"type": "integer", "description": "2 = durée en secondes (gainage/planche/isométrie), 3 = nombre de répétitions."},
+                    "target_value": {"type": "integer", "description": "Secondes si target_type=2, nombre de reps si target_type=3."},
+                    "rest_seconds": {"type": "integer", "description": "Repos en secondes entre les séries (0 si aucun)."},
+                    "weight_kg": {"type": ["number", "null"], "description": "Charge en kg si explicitement précisée (ex: 30), sinon null."},
+                },
+                "required": ["code", "sets", "target_type", "target_value", "rest_seconds", "weight_kg"],
+                "additionalProperties": False,
+            },
+        },
+        "unmatched": {
+            "type": "array",
+            "description": "Lignes purement descriptives (mobilité libre, échauffement général) ou exercices impossibles à associer.",
+            "items": {"type": "string"},
+        },
+    },
+    "required": ["exercises", "unmatched"],
+    "additionalProperties": False,
+}
+
+
+def parser_programme_muscu(
+    nom: str,
+    programme_text: str,
+    catalog: list[dict],
+) -> tuple[list[dict], list[str]] | None:
+    """Traduit un programme libre de musculation saisi par Loys sur Discord en liste
+    d'exercices COROS exacts (gère fautes de frappe, lignes multi-exercices, x3/x4 séries,
+    récups et poids) en choisissant uniquement des codes présents dans `catalog`."""
+    if not est_configure() or not catalog:
+        return None
+    text = (programme_text or "").strip() or (nom or "").strip()
+    if not text:
+        return None
+
+    by_code = {str(e.get("codeName") or ""): e for e in catalog if e.get("codeName")}
+    cat_lines = []
+    for e in catalog:
+        code = e.get("codeName") or ""
+        fr = e.get("fr_name") or ""
+        en = e.get("en_name") or ""
+        if not code:
+            continue
+        label = f"{fr} ({en})" if en and en.lower() != fr.lower() else fr
+        cat_lines.append(f"{code}|{label}")
+
+    system = (
+        "Tu traduis un programme de musculation saisi en texte libre français sur Discord en "
+        "liste exacte d'exercices du catalogue officiel COROS fourni.\n"
+        "RÈGLES STRICTES :\n"
+        "- Respecte SCRUPULEUSEMENT chaque exercice demandé par l'utilisateur et leur ordre exact. "
+        "N'invente aucun exercice absent du texte et n'en supprime aucun.\n"
+        "- Si UNE ligne contient DEUX exercices distincts (ex: 'Gainage planche 3x1min - 45s obliques "
+        "droit puis gauche' ou 'crunch abdos 4x20 + renvoie de jambe'), génère DEUX entrées séparées "
+        "avec les bonnes séries/durées/reps/récups.\n"
+        "- Choisis UNIQUEMENT un `code` existant dans le CATALOGUE COROS ci-dessous. Corrige les fautes "
+        "d'orthographe françaises courantes :\n"
+        "  • 'hip trust' / 'hip thrust' -> Poussée des hanches (T1289 si présent)\n"
+        "  • 'squat ketlebell' / 'squat kettlebell' / 'goblet squat' -> Squat Goblet (T1301 si présent)\n"
+        "  • 'semi soulevé terre' / 'soulevé terre roumain' -> Levée de terre roumaine (T1287 si présent)\n"
+        "  • 'obliques élastique' / 'élastiques obliques rotation' -> Rotation du câble (T1354) ou Coupe de bois oblique (T1250)\n"
+        "  • 'renvoie de jambe' / 'relevé de jambe' -> Levée de jambe (T1034 ou T1035)\n"
+        "  • 'fentes haltères' / 'fentes avec poids' -> Fentes Haltères (T1064)\n"
+        "  • 'mollet debout' -> Extension mollets debout (T1070)\n"
+        "  • 'gainage planche' -> Planche (T1010) ; 'obliques 45s' / 'gainage latéral' -> Gainage latéral (T1185)\n"
+        "- Attention à 'x3' ou 'x4' en fin de ligne sans nombre de reps (ex: 'fentes unilatéral x4' ou "
+        "'planche 1\' / obliques 45s x3') : c'est le NOMBRE DE SÉRIES (sets=4 ou sets=3), pas le nombre de reps !\n"
+        "- Pour les exercices unilatéraux ('par côté', 'de chaque côté'), garde le nombre de reps indiqué "
+        "par série (ne multiplie pas sauf si l'utilisateur écrit 'droit puis gauche' sur le gainage où tu peux garder la durée par côté).\n"
+        "- Repos par défaut si non précisé : 150s (développé couché, tractions, squat barre, soulevé de terre), "
+        "45s (gainage/planche), 60s (autres exercices).\n"
+        "- Reps par défaut si non précisé : 10 reps (ou 60s pour une planche/gainage).\n"
+        "- `weight_kg` : nombre en kg UNIQUEMENT si un poids chiffré est écrit (ex: '30kg' -> 30). "
+        "'avec poids' / 'haltères' sans chiffre -> null.\n"
+        "- Les notes générales sans exercice précis (ex: 'Mobilité jambes à 90° et quelques mouvements', "
+        "'Échauffement élastiques') vont dans `unmatched`."
+    )
+    user = (
+        f"NOM DE LA SÉANCE : {nom or 'Musculation'}\n\n"
+        f"PROGRAMME SAISI PAR LOYS :\n{text}\n\n"
+        f"CATALOGUE COROS (code|nom) :\n" + "\n".join(cat_lines)
+    )
+    raw = _appeler_gemini(
+        system, user, schema=SCHEMA_MUSCU, max_tokens=2048, thinking_level="MINIMAL"
+    )
+    data = json.loads(raw)
+
+    exercises: list[dict] = []
+    unmatched = [str(u).strip() for u in (data.get("unmatched") or []) if str(u).strip()]
+    for item in data.get("exercises") or []:
+        code = str(item.get("code") or "").strip().upper()
+        cat_entry = by_code.get(code)
+        if not cat_entry:
+            continue
+        sets = max(1, int(item.get("sets") or 3))
+        t_type = 2 if int(item.get("target_type") or 3) == 2 else 3
+        t_val = max(1, int(item.get("target_value") or (60 if t_type == 2 else 10)))
+        rest = max(0, int(item.get("rest_seconds") if item.get("rest_seconds") is not None else 60))
+        w_raw = item.get("weight_kg")
+        weight_kg = float(w_raw) if (w_raw is not None and float(w_raw) > 0) else None
+        exercises.append({
+            "origin_id": cat_entry["id"],
+            "name": code,
+            "display_name": cat_entry["fr_name"],
+            "overview": cat_entry.get("overview") or "sid_strength_training",
+            "sets": sets,
+            "target_type": t_type,
+            "target_value": t_val,
+            "rest_seconds": rest,
+            "weight_kg": weight_kg,
+        })
+
+    if not exercises:
+        return None
+    return exercises, unmatched

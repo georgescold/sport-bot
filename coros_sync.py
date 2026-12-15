@@ -100,14 +100,27 @@ def _parse_duration_sec(txt: str) -> int | None:
     return None
 
 
-def _ensure_tab(svc, title: str, headers: list[str]):
-    meta = svc.spreadsheets().get(spreadsheetId=sb.SPREADSHEET_ID).execute()
-    titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
+_KNOWN_TABS: set[str] = set()
+_TECHNICAL_TABS = {COROS_SHEET, LIB_SHEET}
+
+
+def _ensure_tab(svc, title: str, headers: list[str], *, hidden: bool | None = None):
+    if title in _KNOWN_TABS:
+        return
+    meta = svc.spreadsheets().get(
+        spreadsheetId=sb.SPREADSHEET_ID,
+        fields="sheets.properties.title",
+    ).execute()
+    titles = {s["properties"]["title"] for s in meta.get("sheets", [])}
+    _KNOWN_TABS.update(titles)
     end_col = chr(ord("A") + len(headers) - 1)
     if title not in titles:
+        props = {"title": title}
+        if hidden if hidden is not None else (title in _TECHNICAL_TABS):
+            props["hidden"] = True
         svc.spreadsheets().batchUpdate(
             spreadsheetId=sb.SPREADSHEET_ID,
-            body={"requests": [{"addSheet": {"properties": {"title": title}}}]},
+            body={"requests": [{"addSheet": {"properties": props}}]},
         ).execute()
         svc.spreadsheets().values().update(
             spreadsheetId=sb.SPREADSHEET_ID,
@@ -115,6 +128,7 @@ def _ensure_tab(svc, title: str, headers: list[str]):
             valueInputOption="RAW",
             body={"values": [headers]},
         ).execute()
+        _KNOWN_TABS.add(title)
         return
     # Si de nouvelles colonnes ont été ajoutées au schéma (ex: Charge en G), complète l'en-tête
     res = svc.spreadsheets().values().get(
@@ -265,11 +279,26 @@ def _fitness_row_to_dict(r: list[str]) -> dict:
 
 def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int = 14) -> dict:
     svc = sb.get_sheets_service()
-    rows = sb.get_all_rows()
-    log = get_coros_log(svc)
-    fit_log = get_fitness_log(svc)
-    muscu_rows = get_muscu_rows(svc)
-    lib_rows = get_library_rows(svc)
+    ensure_coros_sheet(svc)
+    ensure_fitness_sheet(svc)
+    ensure_muscu_sheet(svc)
+    ensure_library_sheet(svc)
+    batch = svc.spreadsheets().values().batchGet(
+        spreadsheetId=sb.SPREADSHEET_ID,
+        ranges=[
+            f"'{sb.SHEET_NAME}'!A:K",
+            f"'{COROS_SHEET}'!A:G",
+            f"'{FITNESS_SHEET}'!A:J",
+            f"'{MUSCU_SHEET}'!A:I",
+            f"'{LIB_SHEET}'!A:D",
+        ],
+    ).execute()
+    vrs = batch.get("valueRanges", [])
+    rows       = vrs[0].get("values", []) if len(vrs) > 0 else []
+    log        = vrs[1].get("values", []) if len(vrs) > 1 else []
+    fit_log    = vrs[2].get("values", []) if len(vrs) > 2 else []
+    muscu_rows = vrs[3].get("values", []) if len(vrs) > 3 else []
+    lib_rows   = vrs[4].get("values", []) if len(vrs) > 4 else []
 
     kmc = sb.km_jour_col(rows)
     tc = _header_col(rows, "type", sb.COL_TYPE)
@@ -405,6 +434,7 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
         r = by_date.get(d_iso)
         seance = r[sb.COL_SEANCE].strip() if r and len(r) > sb.COL_SEANCE else ""
         typ = r[tc].strip() if r and len(r) > tc else ""
+        is_custom = bool(m["programme"].strip() and not m["coros_workout_id"].strip())
         strength_to_push.append({
             "row_num": m["row_num"],
             "date": d_iso,
@@ -412,6 +442,7 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
             "nom": m["nom"],
             "programme": m["programme"],
             "coros_workout_id": m["coros_workout_id"],
+            "is_custom_programme": is_custom,
             "has_running_same_day": _is_running_workout(seance, typ),
             "running_seance": seance if _is_running_workout(seance, typ) else "",
         })
@@ -464,6 +495,10 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
             "OBLIGATOIRE pour `discord_preview` : reprendre le MÊME détail complet phase par phase / intervalle par intervalle avec allures et FC (sans le préfixe `⌚ COROS — ` ni la charge). INTERDICTION de résumer `discord_preview` en une seule ligne.",
         ],
         "strength_to_push": strength_to_push,
+        "coros_strength_rules": [
+            "INTERDICTION ABSOLUE de planifier un modèle de la bibliothèque COROS (scheduleWorkout) si `is_custom_programme` est true (Loys a saisi ses propres exercices à la main) : ne JAMAIS substituer un template approximatif ! Marquer `status: 'manual_only'`.",
+            "Planifier un modèle de la bibliothèque UNIQUEMENT si `coros_workout_id` est explicitement renseigné OU si `programme` est vide et que `nom` correspond EXACTEMENT à un modèle de `Biblio COROS`.",
+        ],
         "strength_library": strength_library,
         "needs_strength_library_sync": needs_lib_sync,
         "needs_load_backfill": load_count < 10,
@@ -836,8 +871,19 @@ def cmd_mark_strength_pushed(plan: dict) -> dict:
         d = date.fromisoformat(date_iso)
         date_fr = f"{sb.JOURS_FR[d.strftime('%A')]} {d.strftime('%d/%m/%Y')}"
         if statut == "done":
+            lib_name = ""
+            if coros_id:
+                for lr in get_library_rows(svc)[1:]:
+                    if len(lr) >= 2 and lr[0].strip() == coros_id:
+                        lib_name = lr[1].strip()
+                        break
+            titre_affiche = (
+                f"{lib_name} _(modèle bibliothèque COROS)_"
+                if lib_name and lib_name.lower() != nom.lower()
+                else nom
+            )
             txt = (
-                f"💪⌚ <@{sb.USER_ID}> Séance musculation **{nom}** planifiée sur ton calendrier COROS "
+                f"💪⌚ <@{sb.USER_ID}> Séance musculation **{titre_affiche}** planifiée sur ton calendrier COROS "
                 f"pour le **{date_fr}** !\n"
                 f"_Ouvre l'app COROS sur ton téléphone pour synchroniser ta montre._"
             )
@@ -846,10 +892,9 @@ def cmd_mark_strength_pushed(plan: dict) -> dict:
             discord_id = sb.send_message(txt).get("id")
         elif statut == "manual_only":
             txt = (
-                f"💪 <@{sb.USER_ID}> Ta séance musculation **{nom}** ({date_fr}) est enregistrée dans ton planning.\n"
-                f"ℹ️ _Le MCP officiel COROS ne permet pas encore de créer une séance muscu inédite de zéro : "
-                f"seuls les modèles déjà présents dans ta bibliothèque COROS peuvent être planifiés automatiquement. "
-                f"Crée tes modèles types une fois dans l'app COROS et ils apparaîtront en 1 clic dans Discord !_"
+                f"💪 <@{sb.USER_ID}> Ta séance musculation personnalisée **{nom}** ({date_fr}) est enregistrée dans ton planning.\n"
+                f"ℹ️ _Je n'ai PAS mis de modèle pré-enregistré à la place pour ne pas fausser tes exercices. "
+                f"Pour que tes séances libres soient créées automatiquement sur ta montre COROS, ajoute `COROS_EMAIL` et `COROS_PASSWORD` sur Railway._"
             )
             if note_msg:
                 txt += f"\n{note_msg}"
