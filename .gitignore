@@ -7,3 +7,6 @@ __pycache__/
 .env.local
 .venv/
 run_local.py
+run_petitpc.ps1
+*.log
+*.log.bak
