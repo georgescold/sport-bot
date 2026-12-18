@@ -648,6 +648,90 @@ def _fetch_schedule_day(happen_day: str) -> dict:
     return body.get("data") or {}
 
 
+def delete_scheduled_entity(entity_id: str, plan_id: str, plan_program_id: str) -> dict:
+    """Supprime une séance planifiée précise du calendrier COROS (status=3, 1 par appel)."""
+    return _request(
+        "POST",
+        "/training/schedule/update",
+        json_body={
+            "entities": [],
+            "programs": [],
+            "versionObjects": [{
+                "id": str(entity_id),
+                "planId": str(plan_id),
+                "planProgramId": str(plan_program_id),
+                "status": 3,
+            }],
+            "pbVersion": 2,
+        },
+    )
+
+
+def deduplicate_running_schedule(
+    start_iso: str,
+    end_iso: str,
+    double_dates: set[str] | None = None,
+) -> list[dict]:
+    """Filet de sécurité anti-doublon sur le calendrier COROS (course sportType=1 uniquement ;
+    ne touche JAMAIS la musculation sportType=4 ni les jours marqués Double=Oui).
+    Si >1 séance course existe le même jour :
+      - créées à <15 min d'intervalle (double run concurrent) -> conserve la 1re (plus propre),
+      - créées plus tard (modification du coach) -> conserve la plus récente."""
+    double_dates = double_dates or set()
+    start_day = date.fromisoformat(start_iso).strftime("%Y%m%d")
+    end_day = date.fromisoformat(end_iso).strftime("%Y%m%d")
+    body = _request(
+        "GET",
+        "/training/schedule/query",
+        params={"startDate": start_day, "endDate": end_day},
+    )
+    data = body.get("data") or {}
+    plan_id = str(data.get("id") or "")
+    if not plan_id:
+        return []
+    progs_by_idp = {str(p.get("idInPlan")): p for p in (data.get("programs") or [])}
+
+    runs_by_day: dict[str, list[tuple[dict, dict]]] = {}
+    for ent in (data.get("entities") or []):
+        idp = str(ent.get("idInPlan") or "")
+        prog = progs_by_idp.get(idp) or {}
+        if _to_int(prog.get("sportType"), 0) != 1:
+            continue
+        day_s = str(ent.get("happenDay") or "")
+        if len(day_s) != 8:
+            continue
+        d_iso = f"{day_s[:4]}-{day_s[4:6]}-{day_s[6:8]}"
+        if d_iso in double_dates:
+            continue
+        runs_by_day.setdefault(d_iso, []).append((ent, prog))
+
+    removed: list[dict] = []
+    for d_iso, items in sorted(runs_by_day.items()):
+        if len(items) <= 1:
+            continue
+        # Tri par idInPlan croissant (ordre chronologique de création)
+        items.sort(key=lambda pair: _to_int(pair[0].get("idInPlan"), 0))
+        ts_first = _to_int(items[0][1].get("createTimestamp"), 0)
+        ts_last = _to_int(items[-1][1].get("createTimestamp"), 0)
+        # Double run quasi-simultané (<15 min) : garde la 1re ; sinon (modif ultérieure) garde la dernière
+        keeper = items[0] if (ts_first and ts_last and abs(ts_last - ts_first) <= 900) else items[-1]
+        keeper_eid = str(keeper[0].get("id") or "")
+        for ent, prog in items:
+            eid = str(ent.get("id") or "")
+            if not eid or eid == keeper_eid:
+                continue
+            try:
+                delete_scheduled_entity(eid, plan_id, str(ent.get("planProgramId") or ""))
+                removed.append({
+                    "date": d_iso,
+                    "id_in_plan": str(ent.get("idInPlan") or ""),
+                    "name": str(prog.get("name") or ""),
+                })
+            except Exception as e:
+                print(f"⚠️ Suppression doublon COROS {d_iso} ({ent.get('idInPlan')}) : {e}")
+    return removed
+
+
 def _post_schedule_inline(program: dict, date_iso: str, verify: bool = False) -> dict:
     """Planifie un entraînement inline à date_iso SANS JAMAIS toucher les autres
     séances déjà planifiées ce jour-là (multi-activité safe : calcule maxIdInPlan + 1
@@ -745,15 +829,29 @@ def schedule_library_workout(workout_id: str, date_iso: str) -> dict:
     return _post_schedule_inline(found, date_iso)
 
 
-def schedule_custom_strength_workout(name: str, programme_text: str, date_iso: str) -> dict:
+def schedule_custom_strength_workout(
+    name: str,
+    programme_text: str,
+    date_iso: str,
+    *,
+    on_progress=None,
+) -> dict:
     """Parse un programme texte libre Discord (IA Gemini 4 Neon HIGH prioritaire, puis parseur
     regex amélioré en secours), le traduit en exercices COROS exacts et le planifie
     directement sur le calendrier COROS à `date_iso` (sans écraser la course)."""
+    def _emit(done: str | None, nxt: str):
+        if on_progress:
+            try:
+                on_progress(done, nxt)
+            except Exception:
+                pass
+
     catalog = load_strength_catalog()
     exercises: list[dict] = []
     unmatched: list[str] = []
 
     if gemini_assistant and gemini_assistant.est_configure():
+        _emit(None, "1/3 — Analyse de tes exercices via Gemini 4 Neon (10–25 s)…")
         try:
             parsed_ai = gemini_assistant.parser_programme_muscu(name, programme_text, catalog)
             if parsed_ai and parsed_ai[0]:
@@ -768,8 +866,10 @@ def schedule_custom_strength_workout(name: str, programme_text: str, date_iso: s
         raise ValueError(
             "Aucun exercice reconnu dans le programme (essaie ex: 'Gainage 3x1'30, DC 4x10, Tractions 3x8, Fentes 4x10')."
         )
+    _emit(f"1/3 — {len(exercises)} exercice(s) identifié(s)", "2/3 — Envoi sur ton calendrier COROS…")
     program = build_strength_program_payload(name or "Musculation", exercises, catalog)
     sched = _post_schedule_inline(program, date_iso)
+    _emit("2/3 — Séance créée sur COROS", "3/3 — Enregistrement dans le tableur…")
     return {
         **sched,
         "name": name or "Musculation",

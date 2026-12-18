@@ -152,9 +152,12 @@ def _appeler_agy(
     user_text: str,
     schema: dict | None = None,
     timeout_s: int = 150,
+    effort: str | None = None,
 ) -> str:
     """Exécute un appel one-shot via Antigravity CLI (`agy`) sur le forfait Google AI Ultra.
-    Passe le prompt via stdin (évite WinError 206 sur Windows pour les longs prompts)."""
+    Passe le prompt via stdin (évite WinError 206 sur Windows pour les longs prompts).
+    Si `effort` est précisé (ex: 'low' pour le formatage rapide des laps), tente
+    `--model gemini-4-neon --effort <effort>` avec repli automatique sur `AGY_MODEL`."""
     agy_bin = find_agy_bin()
     if not agy_bin:
         raise RuntimeError("Binaire Antigravity CLI (agy) introuvable")
@@ -170,38 +173,48 @@ def _appeler_agy(
 
     schema_file = None
     try:
-        cmd = [
-            agy_bin,
-            "--model", AGY_MODEL,
-            "--output-format", "json",
-            "--mode", "plan",
-            "--disable-slash-commands",
-            "--print-timeout", f"{max(30, timeout_s - 10)}s",
-        ]
         if schema is not None:
             fd, schema_file = tempfile.mkstemp(prefix="sportbot_schema_", suffix=".json")
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(schema, fh, ensure_ascii=False)
-            cmd.extend(["--json-schema", schema_file])
+
+        model_attempts: list[list[str]] = []
+        if effort and effort.lower() != "high":
+            base_model = re.sub(r"-(?:none|low|medium|high|xhigh|max)$", "", AGY_MODEL)
+            model_attempts.append(["--model", f"{base_model}-{effort.lower()}"])
+        model_attempts.append(["--model", AGY_MODEL])
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        r = subprocess.run(
-            cmd,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            env=_clean_agy_env(),
-            cwd=tempfile.gettempdir(),
-            creationflags=creationflags,
-        )
-        out = (r.stdout or "").strip()
-        err = (r.stderr or "").strip()
-        if r.returncode != 0:
-            raise RuntimeError(f"agy rc={r.returncode}: {(err or out)[-400:]}")
-        return _extract_agy_output(out, expect_json=(schema is not None))
+        last_err = ""
+        for model_args in model_attempts:
+            cmd = [
+                agy_bin,
+                *model_args,
+                "--output-format", "json",
+                "--mode", "plan",
+                "--disable-slash-commands",
+                "--print-timeout", f"{max(30, timeout_s - 10)}s",
+            ]
+            if schema_file:
+                cmd.extend(["--json-schema", schema_file])
+            r = subprocess.run(
+                cmd,
+                input=prompt,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                env=_clean_agy_env(),
+                cwd=tempfile.gettempdir(),
+                creationflags=creationflags,
+            )
+            out = (r.stdout or "").strip()
+            err = (r.stderr or "").strip()
+            if r.returncode == 0:
+                return _extract_agy_output(out, expect_json=(schema is not None))
+            last_err = f"agy rc={r.returncode}: {(err or out)[-400:]}"
+        raise RuntimeError(last_err or "agy: échec inconnu")
     finally:
         if schema_file:
             try:
@@ -218,7 +231,8 @@ def _appeler_gemini(
     thinking_level: str | None = None,
 ) -> str:
     if _use_agy():
-        return _appeler_agy(system_text, user_text, schema=schema)
+        eff = thinking_level.lower() if thinking_level else None
+        return _appeler_agy(system_text, user_text, schema=schema, effort=eff)
     cle = os.environ.get("GEMINI_API_KEY", "").strip()
     if not cle:
         raise RuntimeError("GEMINI_API_KEY absente et Antigravity CLI (agy) indisponible")
@@ -389,7 +403,7 @@ def formater_seance_coros(seance_prevue: str, activity: dict) -> dict | None:
         f"DONNÉES BRUTES COROS (JSON) :\n{json.dumps(activity, ensure_ascii=False)}"
     )
     raw = _appeler_gemini(
-        system, user, schema=SCHEMA_FORMAT_COROS, max_tokens=8192, thinking_level=THINKING_LEVEL_DEFAULT
+        system, user, schema=SCHEMA_FORMAT_COROS, max_tokens=4096, thinking_level="LOW"
     )
     data = json.loads(raw)
     summary = "\n".join(l.rstrip() for l in str(data.get("summary") or "").strip().splitlines() if l.strip())

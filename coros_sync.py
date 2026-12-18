@@ -244,6 +244,11 @@ def _header_col(rows, needle: str, default: int) -> int:
     return default
 
 
+def _norm_seance(txt: str) -> str:
+    """Normalise les espaces/retours à la ligne pour comparer deux libellés de séance sans faux positif."""
+    return " ".join((txt or "").split()).strip()
+
+
 def _is_running_workout(seance: str, typ: str) -> bool:
     """True si la séance comporte de la course à pied à pousser sur la montre."""
     s = (seance or "").strip()
@@ -406,7 +411,7 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
         if not _is_running_workout(seance, typ):
             continue
         prev = last_pushed_by_date.get(d_iso)
-        if prev and prev[0] == seance:
+        if prev and _norm_seance(prev[0]) == _norm_seance(seance):
             continue
         workouts_to_push.append({
             "date": d_iso,
@@ -483,6 +488,7 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
         "imported_strength_ids": sorted(imported_strength_ids),
         "workouts_to_push": workouts_to_push,
         "coros_push_rules": [
+            "ANTI-DOUBLON OBLIGATOIRE : AVANT de créer la moindre séance course (`createScheduledWorkout`), appelle TOUJOURS `queryTrainingSchedule(startDate=J, endDate=J+7)` pour vérifier les séances déjà présentes sur le calendrier COROS. Si une séance de course existe déjà à la date D : si c'est déjà la même séance, NE LA RECRÉE PAS (appelle uniquement `--mark-pushed`) ; si Nico l'a modifiée, utilise `updateScheduledWorkout` sur son `idInPlan` existant au lieu d'en créer une 2e !",
             "INTERDICTION ABSOLUE d'enchaîner des répétitions sans repos dans un intervalGroup (repeats > 1) : si le coach ne précise pas de repos (ex: 5x100m accélérations, lignes droites, côtes), TOUJOURS ajouter une étape de récupération manuelle ouverte appui bouton Lap (sectionType=3, targetType=4, sans targetValue ni cible d'allure) dans sets.",
             "Idem entre deux blocs si aucune récup n'est indiquée : insérer une récup manuelle (sectionType=3, targetType=4).",
             "Gammes et retour au calme sans chiffre -> étape ouverte appui bouton Lap (targetType=4).",
@@ -734,10 +740,17 @@ def cmd_apply_import(plan: dict) -> dict:
 
 def cmd_mark_pushed(plan: dict) -> dict:
     date_iso = str(plan["date"]).strip()
-    seance = str(plan.get("seance") or "").strip()
+    seance = _norm_seance(str(plan.get("seance") or ""))
     coros_id = str(plan.get("coros_id") or "").strip()
     statut = str(plan.get("status") or "done").strip()
     svc = sb.get_sheets_service()
+    # Anti-doublon sur Suivi COROS si déjà marqué identique
+    log = get_coros_log(svc)
+    for r in reversed(log[1:]):
+        if len(r) >= 5 and r[0].strip() == date_iso and r[1].strip().lower() == "push":
+            if _norm_seance(r[3]) == seance and r[4].strip().lower() == statut.lower():
+                return {"status": "already_marked", "date": date_iso, "coros_id": r[2].strip() or coros_id}
+            break
     append_coros_log(svc, date_iso, "push", coros_id, seance, statut)
     return {"status": "marked", "date": date_iso, "coros_id": coros_id}
 
