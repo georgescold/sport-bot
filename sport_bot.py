@@ -261,7 +261,51 @@ def discord_headers():
     return {"Authorization": f"Bot {DISCORD_TOKEN}", "Content-Type": "application/json"}
 
 
-def send_message(content: str) -> dict:
+def _is_coros_push_notif(content: str) -> bool:
+    """True si le message est une notification de push planning Sheet -> COROS
+    (ex : 'Nouvelle séance ajoutée sur ton calendrier COROS', 'Séance(s) de Nico
+    synchronisée(s) sur ta montre COROS', alerte doublon calendrier).
+    Synchro silencieuse demandée par Loys : aucune notif Discord sur ces pushs."""
+    low = (content or "").lower()
+    if "coros" not in low:
+        return False
+    # Ne jamais bloquer une évolution EvoLab, un import d'activité terminée ou une erreur muscu custom
+    if any(k in low for k in (
+        "niveau de course coros",
+        "suivi niveau coros",
+        "séance coros synchronisée",
+        "séance musculation coros synchronisée",
+        "non envoyée",
+        "n'ai pas mis",
+    )):
+        return False
+    push_markers = (
+        "ajoutée sur ton calendrier coros",
+        "ajoutées sur ton calendrier coros",
+        "ajoutée au calendrier coros",
+        "ajoutées au calendrier coros",
+        "planifiée sur ton calendrier coros",
+        "planifiées sur ton calendrier coros",
+        "synchronisée sur ta montre coros",
+        "synchronisées sur ta montre coros",
+        "synchronisée sur ton calendrier coros",
+        "synchronisées sur ton calendrier coros",
+        "séance de nico synchronisée",
+        "séances de nico synchronisées",
+        "séance(s) de nico synchronisée",
+        "poussée sur coros",
+        "poussées sur coros",
+        "envoyée sur coros",
+        "envoyées sur coros",
+        "doublon de cette séance",
+    )
+    return any(m in low for m in push_markers)
+
+
+def send_message(content: str, *, force: bool = False) -> dict:
+    if not force and _is_coros_push_notif(content):
+        print("🔇 Notification Discord push planning COROS supprimée (synchro silencieuse).")
+        return {"id": None, "suppressed": True}
     resp = _http.post(
         f"{DISCORD_API}/channels/{CHANNEL_ID}/messages",
         headers=discord_headers(),

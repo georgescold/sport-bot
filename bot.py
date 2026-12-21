@@ -3291,6 +3291,7 @@ async def on_ready():
     if not evening_check_task.is_running():  evening_check_task.start()
     if not morning_reminder_task.is_running(): morning_reminder_task.start()
     if not seance_watch_task.is_running(): seance_watch_task.start()
+    if not coros_dedup_task.is_running(): coros_dedup_task.start()
     bot.add_view(SeanceView())
     bot.add_view(SeanceMultiView())
     bot.add_view(MuscuOnlyView())
@@ -3325,7 +3326,15 @@ async def on_ready():
     except Exception as e:
         print(f"⚠️ Pré-chargement séance du jour : {e}")
     if _coros_direct_enabled():
-        asyncio.create_task(asyncio.to_thread(coros_api.warmup))
+        def _warmup_and_dedup():
+            coros_api.warmup()
+            try:
+                removed = _dedup_coros_calendar_silent()
+                if removed:
+                    print(f"🧹 [démarrage] Doublons COROS supprimés silencieusement : {len(removed)} ({[x['date'] for x in removed]})")
+            except Exception as _de:
+                print(f"⚠️ Dédoublonnage COROS au démarrage ignoré : {_de}")
+        asyncio.create_task(asyncio.to_thread(_warmup_and_dedup))
     else:
         asyncio.create_task(asyncio.to_thread(get_coros_strength_library))
     await bot.change_presence(
@@ -4047,6 +4056,28 @@ def replier_anciennes_lignes(rows=None, jours_visibles_passes: int = 2) -> bool:
     return True
 
 
+def _dedup_coros_calendar_silent(rows=None, days_ahead: int = 14) -> list[dict]:
+    """Supprime silencieusement tout doublon course (sportType=1) sur le calendrier
+    COROS de J à J+days_ahead, sans jamais toucher la musculation (sportType=4),
+    les jours marqués Double=Oui dans Données Loys, ni Données Nico."""
+    if not _coros_direct_enabled():
+        return []
+    _assert_sheet_allowed(SHEET_NAME)
+    rows = rows if rows is not None else get_rows(fresh=False)
+    today_d = aujourdhui()
+    end_d = today_d + datetime.timedelta(days=days_ahead)
+    double_dates = {
+        r[COL_DATE].strip()
+        for r in rows[1:]
+        if len(r) > COL_DOUBLE and r[COL_DATE].strip() and r[COL_DOUBLE].strip().lower() == "oui"
+    }
+    return coros_api.deduplicate_running_schedule(
+        today_d.isoformat(),
+        end_d.isoformat(),
+        double_dates,
+    )
+
+
 # ── TÂCHE 3 : RAPPEL DE SÉANCE DU JOUR : 2h00 ────────────────────────────────
 # Anciennement envoyé à 8h00 (passé à 2h00 heure de Paris à la demande de Loys).
 # ⚠️ L'étape --reminder doit rester désactivée côté routine, sinon double envoi.
@@ -4068,23 +4099,11 @@ async def morning_reminder_task():
     except Exception as e:
         print(f"⚠️ Repli anciennes lignes ignoré : {e}")
 
-    # Filet de sécurité anti-doublon sur le calendrier COROS (J..J+10, course uniquement ;
+    # Filet de sécurité anti-doublon sur le calendrier COROS (J..J+14, course uniquement ;
     # ne touche jamais la musculation ni les jours marqués Double=Oui dans Données Loys)
     if _coros_direct_enabled():
         try:
-            today_d = aujourdhui()
-            end_d = today_d + datetime.timedelta(days=10)
-            double_dates = {
-                r[COL_DATE].strip()
-                for r in rows[1:]
-                if len(r) > COL_DOUBLE and r[COL_DATE].strip() and r[COL_DOUBLE].strip().lower() == "oui"
-            }
-            removed = await asyncio.to_thread(
-                coros_api.deduplicate_running_schedule,
-                today_d.isoformat(),
-                end_d.isoformat(),
-                double_dates,
-            )
+            removed = await asyncio.to_thread(_dedup_coros_calendar_silent, rows)
             if removed:
                 print(f"🧹 Doublons COROS supprimés automatiquement : {len(removed)} ({[x['date'] for x in removed]})")
         except Exception as e:
@@ -4161,6 +4180,16 @@ async def seance_watch_task():
         rows = await asyncio.to_thread(get_rows, True)
     except Exception as e:
         print(f"⚠️ Surveillance séance (lecture sheet) : {e}"); return
+
+    # Filet anti-doublon COROS silencieux toutes les 30 min (réutilise `rows` déjà lu)
+    if _coros_direct_enabled():
+        try:
+            removed = await asyncio.to_thread(_dedup_coros_calendar_silent, rows)
+            if removed:
+                print(f"🧹 [veille 30m] Doublons COROS supprimés silencieusement : {len(removed)} ({[x['date'] for x in removed]})")
+        except Exception as e:
+            print(f"⚠️ Dédoublonnage COROS veille ignoré : {e}")
+
     row_idx = find_row(rows, today_str)
     if row_idx is None: return
 
@@ -4205,6 +4234,33 @@ async def seance_watch_task():
 
 @seance_watch_task.before_loop
 async def before_seance_watch():
+    await bot.wait_until_ready()
+
+
+# ── TÂCHE 5 : DÉDOUBLONNAGE SILENCIEUX COROS POST-ROUTINE ────────────────────
+# Passe 3 min et 7 min après chaque créneau cron de la routine cloud (45 7,12,17,19 * * * UTC,
+# hiver comme été) pour éliminer tout doublon en moins de 3 minutes sans notifier Discord.
+COROS_DEDUP_TIMES_UTC = [
+    datetime.time(hour=h, minute=m, tzinfo=UTC)
+    for h in (7, 12, 17, 19)
+    for m in (48, 52)
+]
+
+
+@tasks.loop(time=COROS_DEDUP_TIMES_UTC)
+async def coros_dedup_task():
+    if not _coros_direct_enabled():
+        return
+    try:
+        removed = await asyncio.to_thread(_dedup_coros_calendar_silent)
+        if removed:
+            print(f"🧹 [post-routine] Doublons COROS supprimés silencieusement : {len(removed)} ({[x['date'] for x in removed]})")
+    except Exception as e:
+        print(f"⚠️ Dédoublonnage post-routine COROS ignoré : {e}")
+
+
+@coros_dedup_task.before_loop
+async def before_coros_dedup():
     await bot.wait_until_ready()
 
 

@@ -282,7 +282,21 @@ def _fitness_row_to_dict(r: list[str]) -> dict:
     }
 
 
-def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int = 14) -> dict:
+PUSH_LOCK_TTL_SECONDS = 900  # 15 min : évite qu'une 2e routine pousse en double le même créneau
+
+
+def _parse_paris_ts(ts_str: str) -> datetime.datetime | None:
+    s = (ts_str or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.datetime.strptime(s, fmt).replace(tzinfo=PARIS)
+        except ValueError:
+            continue
+    return None
+
+
+def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int = 14,
+               readonly: bool = False) -> dict:
     svc = sb.get_sheets_service()
     ensure_coros_sheet(svc)
     ensure_fitness_sheet(svc)
@@ -316,6 +330,8 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
     imported_by_date: dict[str, list[str]] = {}
     imported_strength_by_date: dict[str, list[str]] = {}
     last_pushed_by_date: dict[str, tuple[str, str]] = {}
+    active_push_locks: dict[str, str] = {}
+    now_paris = datetime.datetime.now(PARIS)
 
     for r in log[1:]:
         if len(r) < 2:
@@ -325,6 +341,7 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
         cid = r[2].strip() if len(r) > 2 else ""
         lib = r[3].strip() if len(r) > 3 else ""
         statut = r[4].strip().lower() if len(r) > 4 else ""
+        ts_raw = r[5].strip() if len(r) > 5 else ""
         charge = _parse_float(r[6]) if len(r) > 6 else None
         if direction == "import" and statut == "done":
             if cid:
@@ -337,6 +354,10 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
             imported_strength_by_date.setdefault(d_iso, []).append(cid or lib)
         elif direction == "push" and statut in ("done", "skipped"):
             last_pushed_by_date[d_iso] = (lib, statut)
+        elif direction == "push_lock":
+            dt_lock = _parse_paris_ts(ts_raw)
+            if dt_lock and 0 <= (now_paris - dt_lock).total_seconds() <= PUSH_LOCK_TTL_SECONDS:
+                active_push_locks[d_iso] = _norm_seance(lib)
         if direction in ("import", "import_strength", "load") and statut == "done" and charge is not None and charge > 0:
             load_count += 1
             if cid:
@@ -413,6 +434,8 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
         prev = last_pushed_by_date.get(d_iso)
         if prev and _norm_seance(prev[0]) == _norm_seance(seance):
             continue
+        if active_push_locks.get(d_iso) == _norm_seance(seance):
+            continue
         workouts_to_push.append({
             "date": d_iso,
             "jour": sb.JOURS_FR[d.strftime("%A")],
@@ -421,6 +444,24 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
             "note_coach": note,
             "reason": "modifie" if prev else "nouveau",
         })
+
+    # Verrou distribué (15 min) dans Suivi COROS : empêche 2 routines concurrentes de pousser en double
+    if workouts_to_push and not readonly:
+        try:
+            ts_lock = datetime.datetime.now(PARIS).strftime("%Y-%m-%d %H:%M:%S")
+            lock_rows = [
+                [w["date"], "push_lock", "", _norm_seance(w["seance"])[:300], "locking", ts_lock, ""]
+                for w in workouts_to_push
+            ]
+            svc.spreadsheets().values().append(
+                spreadsheetId=sb.SPREADSHEET_ID,
+                range=f"'{COROS_SHEET}'!A:G",
+                valueInputOption="RAW",
+                insertDataOption="INSERT_ROWS",
+                body={"values": lock_rows},
+            ).execute()
+        except Exception as _lk_err:
+            print(f"⚠️ Verrou push_lock ignoré : {_lk_err}", file=sys.stderr)
 
     # 2 bis) Séances de musculation prévues par Loys (J..J+14) en attente de planification COROS
     strength_to_push = []
@@ -488,6 +529,7 @@ def cmd_status(days_back: int = 2, days_ahead: int = 7, strength_days_ahead: int
         "imported_strength_ids": sorted(imported_strength_ids),
         "workouts_to_push": workouts_to_push,
         "coros_push_rules": [
+            "SYNCHRO SILENCIEUSE SUR DISCORD (OBLIGATOIRE) : NE POSTE AUCUNE notification Discord quand tu pousses, ajoutes ou modifies une séance de Nico vers le calendrier COROS (ni récap, ni alerte de doublon — le bot local nettoie automatiquement les doublons COROS).",
             "ANTI-DOUBLON OBLIGATOIRE : AVANT de créer la moindre séance course (`createScheduledWorkout`), appelle TOUJOURS `queryTrainingSchedule(startDate=J, endDate=J+7)` pour vérifier les séances déjà présentes sur le calendrier COROS. Si une séance de course existe déjà à la date D : si c'est déjà la même séance, NE LA RECRÉE PAS (appelle uniquement `--mark-pushed`) ; si Nico l'a modifiée, utilise `updateScheduledWorkout` sur son `idInPlan` existant au lieu d'en créer une 2e !",
             "INTERDICTION ABSOLUE d'enchaîner des répétitions sans repos dans un intervalGroup (repeats > 1) : si le coach ne précise pas de repos (ex: 5x100m accélérations, lignes droites, côtes), TOUJOURS ajouter une étape de récupération manuelle ouverte appui bouton Lap (sectionType=3, targetType=4, sans targetValue ni cible d'allure) dans sets.",
             "Idem entre deux blocs si aucune récup n'est indiquée : insérer une récup manuelle (sectionType=3, targetType=4).",
@@ -851,7 +893,7 @@ def cmd_mark_strength_pushed(plan: dict) -> dict:
     coros_id = str(plan.get("coros_workout_id") or plan.get("coros_id") or "").strip()
     statut = str(plan.get("status") or "done").strip().lower()
     note_msg = str(plan.get("discord_note") or "").strip()
-    skip_discord = bool(plan.get("skip_discord", False))
+    skip_discord = bool(plan.get("skip_discord", statut == "done"))
     row_num = plan.get("row_num")
 
     svc = sb.get_sheets_service()
@@ -1216,6 +1258,7 @@ def cmd_update_fitness(plan: dict) -> dict:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--status", action="store_true")
+    parser.add_argument("--readonly", action="store_true", help="Avec --status : n'écrit pas de verrou push_lock")
     parser.add_argument("--days-back", type=int, default=2)
     parser.add_argument("--days-ahead", type=int, default=7)
     parser.add_argument("--apply-import", action="store_true")
@@ -1235,7 +1278,7 @@ def main():
         return json.load(sys.stdin)
 
     if args.status:
-        out = cmd_status(days_back=args.days_back, days_ahead=args.days_ahead)
+        out = cmd_status(days_back=args.days_back, days_ahead=args.days_ahead, readonly=args.readonly)
     elif args.apply_import:
         out = cmd_apply_import(_load_plan())
     elif args.apply_strength_import:
